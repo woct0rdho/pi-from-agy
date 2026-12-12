@@ -4,7 +4,9 @@ Convert the conversation history stored by the Antigravity CLI (`agy`) into Pi c
 
 Python 3.11+, standard library only. The tool is read-only on the Antigravity store: it snapshots the SQLite databases through the backup API into a temp directory, never writes into `~/.gemini`, and never reads credentials (`oauth_creds.json`, `google_accounts.json`, `settings.json`).
 
-Status: implemented and validated on Linux against all 24 conversations in this machine's Antigravity store (21 with steps, 3 empty). They are migrated into `~/.pi/agent/sessions` as 21 parent sessions plus 250 task child sessions, and all 271 load through Pi 1.10.0's own `SessionManager`. This is a Linux port of a tool first validated on Windows. The Linux run also fixed nested user/tool-result protobuf decoding and recovered signatures from the harness message outbox. No live continuation prompt was sent (it would spend real quota): validation stops at Pi's loader, `buildSessionContext()`, a discovery pass, and an append-and-reload test.
+Status: implemented and validated on Linux against all 24 conversations in this machine's Antigravity store (21 with steps, 3 empty). They are migrated into `~/.pi/agent/sessions` as 21 parent sessions plus 250 task child sessions, and all 271 load through Pi 1.10.0's own `SessionManager`. This is a Linux port of a tool first validated on Windows. The Linux run also fixed nested user/tool-result protobuf decoding and recovered signatures from the harness message outbox.
+
+Imports are append-only merges: re-running `convert` adds only the steps Antigravity gained and never rewrites a session, so work continued in Pi survives (see "Re-running a conversion"). No live continuation prompt was sent (it would spend real quota): validation stops at Pi's loader, `buildSessionContext()`, a discovery pass, an append-and-reload test, and merge tests that assert the original bytes are a prefix of the merged file.
 
 ## Quick start
 
@@ -22,7 +24,7 @@ python -m agy2pi.cli acp-check <conversation-id>             # DB-derived counts
 
 On Windows PowerShell the only difference is `$Env:PYTHONPATH = 'C:\pi-from-agy\src'`. `list` defaults to `~/.gemini/antigravity-cli` and also accepts `--store` or `AGY_STORE`.
 
-`pip install -e .` provides the same commands as `agy2pi`. `--json` and `--manifest <path>` produce machine-readable output. `convert` also takes `--out <dir>` (target sessions directory), `--dry-run`, `--overwrite`, `--subagents on|off`, `--tool-rename pi|none`, `--shell-tool auto|bash|powershell`, `--images reference|inline|skip`, `--max-image-bytes N`, `--acp-check`, `--write-test` and `--pi-module <dist/core>`. `validate` adds `--child-limit N` for loader-testing child sessions. `--acp-check` launches the real `agy acp`. On a slow network it is optional and is not needed for the structural/content/Pi checks.
+`pip install -e .` provides the same commands as `agy2pi`. `--json` and `--manifest <path>` produce machine-readable output. `convert` also takes `--out <dir>` (target sessions directory), `--dry-run`, `--subagents on|off`, `--tool-rename pi|none`, `--shell-tool auto|bash|powershell`, `--images reference|inline|skip`, `--max-image-bytes N`, `--acp-check`, `--write-test` and `--pi-module <dist/core>`. `validate` adds `--child-limit N` for loader-testing child sessions. `--acp-check` launches the real `agy acp`. On a slow network it is optional and is not needed for the structural/content/Pi checks. There is no `--overwrite` or `--force`: `convert` always merges (see "Re-running a conversion").
 
 ## What is converted
 
@@ -102,9 +104,35 @@ Inlining everything is what produced a 364 MB session for the large Windows conv
 
 When Antigravity truncates a tool result it saves the full text under `brain/<conversation>/.system_generated/steps/<n>/output.txt` and the transcript's visible result points at that file. The migration records the path and size in `toolResult.details.agy` for every such file (3,882 files / 56,989,106 bytes here) instead of inlining 57 MB into the conversation. The files stay in the Antigravity store, just like reference-mode images. `audit` verifies that every referenced file still exists and has the recorded size.
 
+## Re-running a conversion
+
+Both stores are append-only, so a conversion is a merge, not a replace: the file is never rewritten, only appended to, and entries Pi added while the user continued the session are kept. The target path is content-addressed - `<start timestamp>_<conversation uuid>.jsonl` under `--<mangled cwd>--`, where the timestamp is the source conversation's first record (never the moment of conversion) and the id is the Antigravity conversation UUID - so converting the same conversation twice always targets the same file and never creates a second session. `convert --all` reports `created`, `appended`, `branched` or `unchanged` for every conversation.
+
+What a merge does, in order:
+- It builds the full session from the current Antigravity steps (deterministic entry ids, so the result for a given source is byte-stable).
+- It reads the import bookmark next to the session, `<session>.agy2pi.json`, which records how many source steps were imported, the byte range and sha256 of every segment this tool wrote, and the id of the imported tip.
+- It verifies those segments are still intact, then appends only the entries belonging to steps that were not imported yet. Nothing that is already in the file is rewritten.
+
+Four cases follow from that:
+
+| Situation | Result |
+|---|---|
+| no session yet | `created`: the whole session is written |
+| Antigravity gained steps, Pi did not continue | `appended`: the new entries continue the imported chain, so the new turn is the current leaf |
+| Pi continued, Antigravity has nothing new | `unchanged`: nothing is written. Pi's entries are untouched |
+| both grew | `branched`: the new Antigravity steps are appended as a sibling branch hanging off the previously imported tip, Pi's own continuation stays a separate branch, and a final `custom` entry `agy.merge` (not in context) records the branch and keeps Pi's line as the current leaf. `/tree` shows both. Continuing in Pi does not silently jump back to the Antigravity line. |
+
+So a second `convert --all` is a no-op: it exits 0 and leaves every session and every child session alone. A later import continues whichever branch it belongs to, because the bookmark tracks the imported tip. It never re-attaches new Antigravity turns under Pi's continuation as if they had happened after it.
+
+Child task sessions are reconciled on every run: a deleted child is recreated, and a child that was continued in Pi is left untouched and reported per task. Their hashes live in the parent's bookmark, so the converter can tell its own stale output (safe to regenerate) from a session the user has moved forward.
+
+Two edge cases are handled explicitly rather than with a flag. A session written by an older build (before bookmarks existed) is adopted when its first entries match the current build byte for byte, which is how the eight sessions on this machine were recognised. A session whose imported entries were changed in place cannot be recognised as either an extension or a previous import, so `convert` reports the conflict and leaves the file alone. There is nothing to overwrite it with and no flag to force it.
+
+One consequence worth knowing: because the timestamp is the source's first record, a session whose Antigravity conversation is deleted and recreated under the same UUID would keep the same path.
+
 ## Target format (Pi v3 session JSONL)
 
-Written to `~/.pi/agent/sessions/--<mangled-cwd>--/<timestamp>_<session-id>.jsonl`, with the Antigravity conversation UUID reused as the session id so a migration is idempotent. Entry ids are deterministic counters, so repeated conversions are byte-stable. Entries form a single chain (`id` / `parentId`), which keeps `/tree`, `/fork` and `/clone` working later.
+Written to `~/.pi/agent/sessions/--<mangled-cwd>--/<timestamp>_<session-id>.jsonl`, with the Antigravity conversation UUID reused as the session id so a migration is idempotent. Entry ids are deterministic counters, so repeated conversions are byte-stable. Entries form a tree (`id` / `parentId`). A fresh import is a single chain, and a merge that races Pi's continuation adds a sibling branch, which keeps `/tree`, `/fork` and `/clone` working.
 
 The constructs relied on, from `docs/session-format.md`, `docs/message-types.md` and Pi's own source:
 - `session` header: `version: 3`, `id`, ISO `timestamp`, `cwd`, optional `parentSession`. Task child sessions always set it. The 15 non-empty nested/research conversations now set it to their `parent_conversation_id` session, and the same link is recorded in `agy.migration`.
@@ -125,14 +153,14 @@ The constructs relied on, from `docs/session-format.md`, `docs/message-types.md`
 |- annotations/<conversation-uuid>.pbtxt      picker title annotation (mirrors the summary title)
 |- history.jsonl                              slash-command history with workspace/timestamp
 |- implicit/*.pb                              Antigravity implicit-state blobs (not conversation history)
-*- brain/<conversation-uuid>/.system_generated/
+\- brain/<conversation-uuid>/.system_generated/
    |- logs/transcript.jsonl                   readable mirror (no thinking)
    |- logs/transcript_full.jsonl              readable mirror incl. thinking, model, tokens, media, retry errors
    |- logs/media/step_<n>_media_<k>.<ext>     images produced or consumed at step n
    |- messages/<uuid>.json                    harness <-> agent outbox. Tool metadata incl. thinkingSignature
    |- messages/read.json                      message read receipts (id -> true)
    |- steps/<n>/output.txt                    full (untruncated) tool output
-   *- tasks/task-<n>.log                      subagent task result text
+   \- tasks/task-<n>.log                      subagent task result text
 ```
 
 The `conversations` table layout that matters: `steps(idx, step_type, status, metadata, error_details, step_payload, step_format)`, `trajectory_meta(trajectory_id, cascade_id, trajectory_type, source)`, `trajectory_metadata_blob(id, data)`, `parent_references(idx, data)`, and auxiliary `gen_metadata` / `executor_metadata` / `battle_mode_infos`. `conversation_summaries` also carries `parent_conversation_id`, `nesting_depth`, `agent_name`, `project_id`, `app_data_dir`, `status`, `last_user_input_time`, `killed` and `preview`.
@@ -191,14 +219,14 @@ pi-from-agy/
 |  |- model.py                   portable step/call/usage dataclasses, drop counters
 |  |- map_tools.py               tool name/argument mapping, runtime model -> public id + level
 |  |- images.py                  image policy resolution (reference / inline / skip)
-|  |- pi_writer.py               Pi v3 JSONL writer, deterministic ids, compaction anchors, lineage
+|  |- pi_writer.py               Pi v3 JSONL writer, deterministic ids, compaction anchors, append-only merge
 |  |- subagents.py               task logs -> child sessions with parentSession
 |  |- verify.py                  source-vs-session audit + cross-platform Pi loader discovery
 |  |- validate.py                content, transcript-alignment and child-session checks
 |  |- acp.py                     optional `agy acp` replay cross-check
 |  |- pi_verify.mjs              loads a session with Pi's own SessionManager
-|  *- cli.py                     list / convert / verify / audit / acp-check / validate
-*- tests/                        synthetic fixture store + 25 pytest cases
+|  \- cli.py                     list / convert / verify / audit / acp-check / validate
+\- tests/                        synthetic fixture store + 34 pytest cases
 ```
 
 ## Fidelity and safety rules
@@ -206,7 +234,7 @@ pi-from-agy/
 - Never fabricate: unknown or undecodable data becomes a `custom` provenance entry or a counter, never text.
 - Preserve opaque state verbatim: signature bytes are copied as-is and base64-encoded only at the Pi boundary. Thinking text is copied even though nothing here can decrypt or interpret it.
 - Read-only on Antigravity: every database is read from a backup-API snapshot in a temp directory. The live store is never written, moved or locked.
-- Idempotent, collision-safe publishing: the target file is written to a temp name and moved into place, an existing session is never overwritten without `--overwrite`, and the session id is the conversation UUID.
+- Append-only, collision-safe merging: the target path is derived from the conversation, every write appends after verifying the sha256 of what was written before, and no flag exists that would rewrite a session. A merge that races Pi's continuation produces a sibling branch rather than splicing two timelines. The session id is the conversation UUID.
 - Complete tool pairing: every result is paired with a call. Calls that the store pruned are rebuilt from the result metadata plus the transcript rather than invented, and an orphan result only ever gets a clearly marked synthetic call. `toolResult.isError` follows the DB terminal state and a transcript `ERROR`/`CANCELED`, not a background task that is still `RUNNING` (241 such successes used to be mislabeled).
 - Independent content checks: the produced session is compared both with the intermediate steps and with the separately produced transcript mirror (tool result text, user prompt, system notice, checkpoint summary, assistant text). A decoding bug that corrupts both sides equally is caught by this second pass.
 - Binary tool output is copied through the transcript as UTF-8 with replacement for invalid byte sequences. The original bytes remain in `steps/<n>/output.txt`.
@@ -215,7 +243,7 @@ pi-from-agy/
 
 ## Validation
 
-Every `convert`/`validate` runs six independent checks:
+Every `convert`/`validate` runs seven checks (the `agy acp` one is optional):
 - Structural audit - counts and totals against the source: user/assistant messages, tool calls and results, thinking blocks and their total characters, signature count and total bytes, compaction count and summary characters, images, tool-output references, checkpoint artifacts, and transcript retry records.
 - Verbatim content lookup - each source string looked up in the produced file: user texts, assistant texts, thinking traces, tool-call name/argument/signature pairs (by call id), tool results and system notices, compaction summaries, and signature blobs compared as bytes.
 - Transcript alignment - every migrated tool result, user prompt, system notice, assistant text and checkpoint summary is compared with the independent `transcript_full.jsonl` rendering. This is what exposed the Linux nested-payload corruption.
@@ -226,7 +254,11 @@ Every `convert`/`validate` runs six independent checks:
 
 Linux migration result (24 conversations, 3 empty): all 21 parent sessions and all 250 task children exist. The 21 parents contain 118 user messages, 3,502 assistant messages, 2,086 thinking blocks, 6,774 tool calls, 6,774 tool results, 291 system messages, 30 compactions, 2,336 signatures / 6,619,374 bytes, 4 media references, 3,882 full-output references, 974 edit diffs and 111 retry-error provenance entries. Content lookup verified 118 user texts, 288 assistant texts, 2,086 thinking traces, 6,774 call name/argument pairs, 7,065 result/system texts, 30 summaries and 2,336 signature blobs with zero misses.
 
-`Transcript alignment and the edit-diff content check passed, Pi loaded all 271 sessions (21 parents + 250 children) with zero JSON/pairing/anchor errors, the parent write test appended and reloaded successfully, and Pi's `listAll` discovery returned all 271 with the right ids, titles, cwds, message counts and parent links. The stored edit diff was also passed through Pi's own `renderDiff` (54 rendered lines for the first sample), confirming that the edit contents are displayable and not merely present in JSONL. The 271 installed files total 116,179,819 bytes (74,688,099 parent + 41,491,720 child), including 974 edit diffs. The largest parent is 31.0 MB and the largest child is 23.0 MB because full task logs and edit content are preserved. The Windows run (8 conversations, 274 child sessions, 15.6 MB) remains the earlier validation record.
+Transcript alignment and the edit-diff content check passed, Pi loaded all 271 sessions (21 parents + 250 children) with zero JSON/pairing/anchor errors, the parent write test appended and reloaded successfully, and Pi's `listAll` discovery returned all 271 with the right ids, titles, cwds, message counts and parent links. The stored edit diff was also passed through Pi's own `renderDiff` (54 rendered lines for the first sample), confirming that the edit contents are displayable and not merely present in JSONL. The 271 installed files total 116,179,819 bytes (74,688,099 parent + 41,491,720 child), including 974 edit diffs. The largest parent is 31.0 MB and the largest child is 23.0 MB because full task logs and edit content are preserved.
+
+The earlier Windows run (8 conversations, 274 child sessions) now holds 282 files totalling 25,232,704 bytes (23,687,978 parent + 1,544,726 child), the largest parent being 22.4 MB: 194 user and 1,946 assistant messages, 925 thinking traces (762,627 chars), 3,295 tool calls and results, 215 signatures (356,968 bytes), 850 edit diffs, 13 compactions and 758 referenced images. Re-running `convert --all` on those sessions adopted them, wrote an `.agy2pi.json` bookmark next to each, reported all 8 as `unchanged` with exit 0, and left every byte identical.
+
+A merge test on the 5,769-step conversation appended a turn and left all 13 compaction anchors resolving, entry ids unique and parents intact (`contextMessages` 276 -> 277). The same test on the 147-step conversation appended a turn into 5 children's parent and produced `contextMessages` 147 -> 148. A simulated Pi continuation plus a new Antigravity turn produced `branched`: the new turn hung off the imported tip, the `agy.merge` note became the leaf, Pi's context stayed on its own branch, and `duplicateEntryIds` / `missingParents` were 0.
 
 ## Known limits and open questions
 

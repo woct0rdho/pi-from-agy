@@ -19,11 +19,18 @@ from agy2pi.edit_diff import build_edit_diff, render_file_edits  # noqa: E402
 from agy2pi.conversation import load_conversation  # noqa: E402
 from agy2pi.map_tools import map_call, split_model  # noqa: E402
 from agy2pi.model import Call, Conversation, Step  # noqa: E402
-from agy2pi.pi_writer import mangle_cwd, write_session  # noqa: E402
+from agy2pi.pi_writer import (  # noqa: E402
+    SessionWriteConflict,
+    mangle_cwd,
+    read_sidecar,
+    record_children,
+    session_sidecar_path,
+    write_session,
+)
 from agy2pi.reader import _decode_notice, _decode_user_text, load_transcript  # noqa: E402
 from agy2pi.subagents import collect_tasks, write_subagent_sessions  # noqa: E402
 from agy2pi import protobuf as pb  # noqa: E402
-from agy2pi.validate import check_transcript_alignment  # noqa: E402
+from agy2pi.validate import check_edit_diffs, check_transcript_alignment  # noqa: E402
 
 
 @pytest.fixture()
@@ -418,9 +425,11 @@ def test_subagent_child_sessions(fixture_store, tmp_path):
     assert tasks[0].task_number == TASK_NUMBER
     assert tasks[0].brief and "fixture" in tasks[0].brief.lower()
 
-    children = write_subagent_sessions(conversation, tasks, written.path, counters)
+    children, child_problems = write_subagent_sessions(conversation, tasks, written.path, counters)
+    assert child_problems == []
     assert len(children) == 1
-    child_entries = _read_entries(children[0])
+    child_path = children[TASK_NUMBER]
+    child_entries = _read_entries(child_path)
     assert child_entries[0]["parentSession"] == str(written.path)
     names = [e.get("name") for e in child_entries if e["type"] == "session_info"]
     assert names == [f"subagent task-{TASK_NUMBER}"]
@@ -428,7 +437,7 @@ def test_subagent_child_sessions(fixture_store, tmp_path):
     assert roles == ["user", "assistant"]
     assistant = next(e for e in child_entries if e["type"] == "message" and e["message"]["role"] == "assistant")
     assert assistant["message"]["content"][0]["text"].startswith("subagent finished")
-    load = verify.pi_load(children[0])
+    load = verify.pi_load(child_path)
     if load.ok:
         assert load.report["contextMessages"] == 2
     assert conversation_counters.conversions.get("subagent_sessions") == 1
@@ -532,3 +541,198 @@ def test_file_edit_data_takes_priority_over_arguments(tmp_path):
     assert details["agy"]["editDiffSource"] == "fileEdit"
     assert details["diff"].splitlines() == ["    1 before", "-   2 old", "+   2 new", "    3 after"]
     assert details["firstChangedLine"] == 2
+
+
+def test_reconvert_is_idempotent(fixture_store, tmp_path):
+    conversation, _ = load_conversation(CONVERSATION_ID, root=fixture_store["root"])
+    first = write_session(conversation, tmp_path / "sessions")
+    before = first.path.read_bytes()
+
+    second = write_session(conversation, tmp_path / "sessions")
+    assert second.state == "unchanged"
+    assert second.path == first.path
+    assert first.path.read_bytes() == before
+    assert len(list((tmp_path / "sessions").rglob("*.jsonl"))) == 1
+    sidecar = read_sidecar(first.path)
+    assert sidecar and sidecar["importedUpto"] == len(conversation.steps)
+
+
+def _append_entry(path: Path, custom_type: str = "pi.continued") -> bytes:
+    entry = {"type": "custom", "customType": custom_type, "data": {}, "id": "aaaaaaa1", "parentId": None}
+    with path.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(entry) + "\n")
+    return path.read_bytes()
+
+
+def test_pi_appends_survive_when_antigravity_has_nothing_new(fixture_store, tmp_path):
+    conversation, _ = load_conversation(CONVERSATION_ID, root=fixture_store["root"])
+    written = write_session(conversation, tmp_path / "sessions")
+    after_append = _append_entry(written.path)
+
+    again = write_session(conversation, tmp_path / "sessions")
+    assert again.state == "unchanged"
+    assert written.path.read_bytes() == after_append
+    assert "pi.continued" in written.path.read_text(encoding="utf-8")
+
+
+def test_new_steps_append_without_rewriting_the_common_prefix(fixture_store, tmp_path):
+    conversation, _ = load_conversation(CONVERSATION_ID, root=fixture_store["root"])
+    written = write_session(conversation, tmp_path / "sessions")
+    before = written.path.read_bytes()
+    before_entries = len(_read_entries(written.path))
+    context_before = (verify.pi_load(written.path).report or {}).get("contextMessages")
+    conversation.steps.append(
+        Step(idx=900, kind="user", status=3, created_at="2026-01-02T00:00:00Z", text="a late follow-up question")
+    )
+
+    merged = write_session(conversation, tmp_path / "sessions")
+    assert merged.state == "appended"
+    assert merged.appended_from == 900
+    after = written.path.read_bytes()
+    assert after.startswith(before)
+    assert b"a late follow-up question" in after
+    entries = _read_entries(written.path)
+    assert len(entries) > before_entries
+    assert entries[-1]["parentId"] == entries[-2]["id"]
+    load = verify.pi_load(written.path)
+    if load.ok:
+        assert load.report["missingParents"] == 0
+        assert load.report["contextMessages"] == context_before + 1
+
+
+def test_both_sides_growing_creates_a_sibling_branch(fixture_store, tmp_path):
+    conversation, _ = load_conversation(CONVERSATION_ID, root=fixture_store["root"])
+    written = write_session(conversation, tmp_path / "sessions")
+    imported_tip = read_sidecar(written.path)["tipId"]
+    after_pi = _append_entry(written.path)
+    pi_tip = _read_entries(written.path)[-1]["id"]
+    context_before = (verify.pi_load(written.path).report or {}).get("contextMessages")
+    conversation.steps.append(
+        Step(idx=901, kind="user", status=3, created_at="2026-01-03T00:00:00Z", text="written after the Pi continuation")
+    )
+
+    merged = write_session(conversation, tmp_path / "sessions")
+    assert merged.state == "branched"
+    assert written.path.read_bytes().startswith(after_pi)
+    entries = _read_entries(written.path)
+    assert entries[-1]["type"] == "custom" and entries[-1]["customType"] == "agy.merge"
+    assert entries[-1]["parentId"] == pi_tip
+    new_user = next(
+        entry for entry in entries if (entry.get("message") or {}).get("content") == "written after the Pi continuation"
+    )
+    assert new_user["parentId"] == imported_tip
+    assert "pi.continued" in written.path.read_text(encoding="utf-8")
+
+    load = verify.pi_load(written.path)
+    assert load.ok, load.error
+    assert load.report["duplicateEntryIds"] == 0
+    assert load.report["missingParents"] == 0
+    # Pi's continuation is still the leaf, so its context does not gain the sibling branch.
+    assert load.report["contextMessages"] == context_before
+
+
+def test_source_growth_after_pi_continuation_returns_to_the_antigravity_branch(fixture_store, tmp_path):
+    conversation, _ = load_conversation(CONVERSATION_ID, root=fixture_store["root"])
+    written = write_session(conversation, tmp_path / "sessions")
+    conversation.steps.append(
+        Step(idx=902, kind="user", status=3, created_at="2026-01-04T00:00:00Z", text="first merged turn")
+    )
+    assert write_session(conversation, tmp_path / "sessions").state == "appended"
+    _append_entry(written.path)
+    conversation.steps.append(
+        Step(idx=903, kind="user", status=3, created_at="2026-01-05T00:00:00Z", text="second merged turn")
+    )
+
+    merged = write_session(conversation, tmp_path / "sessions")
+    assert merged.state == "branched"
+    entries = _read_entries(written.path)
+    second = next(
+        entry for entry in entries if (entry.get("message") or {}).get("content") == "second merged turn"
+    )
+    first = next(
+        entry for entry in entries if (entry.get("message") or {}).get("content") == "first merged turn"
+    )
+    # The new segment continues the earlier merge's branch, not the Pi append.
+    assert second["parentId"] == first["id"]
+
+
+def test_child_continuation_is_left_alone_and_missing_children_return(fixture_store, tmp_path):
+    conversation, _ = load_conversation(CONVERSATION_ID, root=fixture_store["root"])
+    written = write_session(conversation, tmp_path / "sessions")
+    counters = written.counters
+    tasks = collect_tasks(conversation, store.task_logs(fixture_store["root"], CONVERSATION_ID), counters)
+    children, problems = write_subagent_sessions(conversation, tasks, written.path, counters)
+    assert problems == [] and TASK_NUMBER in children
+    record_children(written.path, children)
+    child = children[TASK_NUMBER]
+    after_append = _append_entry(child)
+
+    again, child_problems = write_subagent_sessions(conversation, tasks, written.path, counters)
+    assert len(child_problems) == 1 and f"task-{TASK_NUMBER}" in child_problems[0]
+    assert child.read_bytes() == after_append
+
+    child.unlink()
+    recreated, recreated_problems = write_subagent_sessions(conversation, tasks, written.path, counters)
+    assert recreated_problems == []
+    assert TASK_NUMBER in recreated
+    assert "pi.continued" not in child.read_text(encoding="utf-8")
+
+
+def test_sessions_written_before_sidecars_are_adopted(fixture_store, tmp_path):
+    conversation, _ = load_conversation(CONVERSATION_ID, root=fixture_store["root"])
+    written = write_session(conversation, tmp_path / "sessions")
+    session_sidecar_path(written.path).unlink()
+
+    adopted = write_session(conversation, tmp_path / "sessions")
+    assert adopted.state == "unchanged"
+    sidecar = read_sidecar(written.path)
+    assert sidecar and sidecar["importedUpto"] == len(conversation.steps)
+
+
+def test_modified_imported_entries_are_not_touched(fixture_store, tmp_path):
+    conversation, _ = load_conversation(CONVERSATION_ID, root=fixture_store["root"])
+    written = write_session(conversation, tmp_path / "sessions")
+    session_sidecar_path(written.path).unlink()
+    lines = written.path.read_text(encoding="utf-8").splitlines()
+    entry = json.loads(lines[1])
+    entry["customType"] = "agy.from_an_older_build"
+    lines[1] = json.dumps(entry, ensure_ascii=False)
+    written.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    before = written.path.read_bytes()
+
+    with pytest.raises(SessionWriteConflict):
+        write_session(conversation, tmp_path / "sessions")
+    assert written.path.read_bytes() == before
+
+
+def test_write_file_edits_do_not_require_an_edit_diff(tmp_path):
+    conversation = Conversation(
+        id="write-session",
+        title="write",
+        cwd=str(tmp_path),
+        cwd_original=None,
+        created_at="2026-01-01T00:00:00Z",
+        updated_at=None,
+        steps=[
+            Step(
+                idx=0,
+                kind="planner",
+                status=3,
+                created_at="2026-01-01T00:00:01Z",
+                calls=[Call(id="call_write_1", name="write_file", arguments={"Path": "a.py", "Content": "line\n"})],
+            ),
+            Step(
+                idx=1,
+                kind="tool_result",
+                status=3,
+                created_at="2026-01-01T00:00:02Z",
+                text="Created a.py",
+                result_call_id="call_write_1",
+                result_call_name="write_file",
+                file_edits=[{"path": "a.py", "lineCount": 1, "added": 1, "removed": 0,
+                             "lines": [{"type": 1, "text": "line"}]}],
+            ),
+        ],
+    )
+    written = write_session(conversation, tmp_path / "sessions")
+    assert check_edit_diffs(conversation, written.path) == []

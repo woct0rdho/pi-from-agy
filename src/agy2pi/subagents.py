@@ -6,6 +6,7 @@ The task number matches the step index that launched it, which is how the brief 
 recovered without inventing anything.
 """
 
+import hashlib
 import json
 import os
 from dataclasses import dataclass
@@ -15,8 +16,10 @@ from .model import Conversation, Counters
 from .pi_writer import (
     API,
     PROVIDER,
+    conversation_stamp,
     epoch_ms,
-    iso_timestamp,
+    read_sidecar,
+    serialize_entries,
     split_model,
 )
 
@@ -126,24 +129,41 @@ def child_session_path(parent_path: Path, task_number: int) -> Path:
     return parent_path.with_name(f"{parent_path.stem}_subagent-task-{task_number}.jsonl")
 
 
+def reconcile_child(path: Path, data: bytes, recorded: dict | None) -> str | None:
+    """Write a child session unless Pi has continued it. Returns the state, or None on conflict."""
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".jsonl.tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+        return "created"
+    existing = path.read_bytes()
+    if existing == data:
+        return "unchanged"
+    if recorded and recorded.get("sha256") == hashlib.sha256(existing).hexdigest():
+        # The file is still exactly what we wrote, so it is safe to regenerate.
+        tmp = path.with_suffix(".jsonl.tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+        return "updated"
+    return None
+
+
 def write_subagent_sessions(
     conversation: Conversation,
     tasks: list[SubagentTask],
     parent_path: Path,
     counters: Counters,
-    *,
-    overwrite: bool = False,
-) -> list[Path]:
-    """Write one child session per task log. Returns the created paths."""
-    written: list[Path] = []
+) -> tuple[dict[int, Path], list[str]]:
+    """Write one child session per task log. Returns task number -> path, plus problems."""
+    written: dict[int, Path] = {}
+    problems: list[str] = []
+    recorded = (read_sidecar(parent_path) or {}).get("children") or {}
     runtime_model = next((step.model for step in conversation.steps if step.model), None)
     model_id, level = split_model(runtime_model)
     for task in tasks:
         path = child_session_path(parent_path, task.task_number)
-        if path.exists() and not overwrite:
-            counters.drop("subagent child session already existed")
-            continue
-        start = iso_timestamp(conversation.created_at)
+        start = conversation_stamp(conversation)
         header = {
             "type": "session",
             "version": 3,
@@ -221,19 +241,24 @@ def write_subagent_sessions(
         ordered = [entries[0]] + [
             {k: e[k] for k in ("type", "id", "parentId", *e.keys()) if k in e} for e in entries[1:]
         ]
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".jsonl.tmp")
-        tmp.write_text(
-            "\n".join(json.dumps(e, ensure_ascii=False) for e in ordered) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(tmp, path)
-        written.append(path)
+        data = serialize_entries(ordered)
+        state = reconcile_child(path, data, recorded.get(str(task.task_number)))
+        if state is None:
+            problems.append(
+                f"subagent task-{task.task_number}: the child session was changed in Pi, so it was left untouched"
+            )
+            written[task.task_number] = path
+            continue
+        if state in ("unchanged",):
+            counters.drop("subagent child session unchanged")
+            written[task.task_number] = path
+            continue
+        written[task.task_number] = path
         counters.convert("subagent_sessions")
-    return written
+    return written, problems
 
 
-def subagent_manifest(tasks: list[SubagentTask], written: list[Path]) -> list[dict]:
+def subagent_manifest(tasks: list[SubagentTask], written: dict[int, Path]) -> list[dict]:
     return [
         {
             "taskNumber": task.task_number,
@@ -243,7 +268,7 @@ def subagent_manifest(tasks: list[SubagentTask], written: list[Path]) -> list[di
             "logChars": len(task.log_text),
             "logBytes": task.log_bytes,
             "truncated": task.truncated,
-            "childSession": str(written[index]) if index < len(written) else None,
+            "childSession": str(written[task.task_number]) if task.task_number in written else None,
         }
-        for index, task in enumerate(tasks)
+        for task in tasks
     ]

@@ -9,7 +9,7 @@ from pathlib import Path
 from . import acp, store, validate, verify
 from .conversation import list_conversations, load_conversation
 from .model import Conversation
-from .pi_writer import session_file_path, write_session
+from .pi_writer import SessionWriteConflict, record_children, session_file_path, write_session
 from .subagents import collect_tasks, subagent_manifest, write_subagent_sessions
 
 
@@ -135,12 +135,13 @@ def cmd_convert(args) -> int:
         try:
             parent_id = conversation.provenance.get("parentConversationId")
             parent_path = path_by_id.get(parent_id) if parent_id else None
-            if parent_id and parent_path is None and parent_id not in targets:
+            if parent_id and parent_path is None:
+                # Resolve the parent's target path from the source, not from the filesystem:
+                # `convert --all` orders parents first, and a path that depends on whether an
+                # earlier run created the file would make a re-conversion differ from the first.
                 try:
                     parent_conversation, _ = load_conversation(parent_id, args.store)
-                    candidate = session_file_path(out_dir, parent_conversation)
-                    if candidate.exists():
-                        parent_path = candidate
+                    parent_path = session_file_path(out_dir, parent_conversation)
                 except (FileNotFoundError, RuntimeError):
                     parent_path = None
             written = write_session(
@@ -149,15 +150,15 @@ def cmd_convert(args) -> int:
                 rename_tools=args.tool_rename == "pi",
                 max_image_bytes=args.max_image_bytes,
                 image_mode=args.images,
-                overwrite=args.overwrite,
                 shell_tool=None if args.shell_tool == "auto" else args.shell_tool,
                 parent_session=str(parent_path) if parent_path else None,
             )
-        except FileExistsError as exc:
+        except SessionWriteConflict as exc:
             results.append({"conversation_id": conversation_id, "ok": False, "error": str(exc)})
             failures += 1
             continue
-        path_by_id[conversation_id] = written.path
+        if written.state != "unchanged":
+            path_by_id[conversation_id] = written.path
         lineage_problems = (
             validate.check_lineage(conversation, written.path)
             if conversation.provenance.get("parentConversationId") in path_by_id
@@ -165,14 +166,39 @@ def cmd_convert(args) -> int:
         )
 
         counters = written.counters
-        subagent_files: list[Path] = []
+        subagent_files: dict[int, Path] = {}
+        subagent_problems: list[str] = []
         tasks = []
         if args.subagents == "on":
             task_paths = store.task_logs(store.store_root(str(args.store) if args.store else None), conversation_id)
             tasks = collect_tasks(conversation, task_paths, counters)
-            subagent_files = write_subagent_sessions(
-                conversation, tasks, written.path, counters, overwrite=args.overwrite
+            subagent_files, subagent_problems = write_subagent_sessions(
+                conversation,
+                tasks,
+                written.path,
+                counters,
             )
+            record_children(written.path, subagent_files)
+
+        if written.state == "unchanged":
+            # The parent is untouched, but child sessions are still reconciled so a missing
+            # or continued task child is recreated or reported on a repeat run.
+            results.append(
+                {
+                    "conversation_id": conversation_id,
+                    "title": conversation.title,
+                    "ok": not subagent_problems,
+                    "session": str(written.path),
+                    "steps": len(conversation.steps),
+                    "skipped": "already converted. Pi is not behind the Antigravity store",
+                    "state": written.state,
+                    "subagents": subagent_manifest(tasks, subagent_files),
+                    "subagentProblems": subagent_problems,
+                }
+            )
+            if subagent_problems:
+                failures += 1
+            continue
 
         audit_result = verify.audit(
             conversation,
@@ -184,7 +210,9 @@ def cmd_convert(args) -> int:
         transcript_problems = validate.check_transcript_alignment(
             conversation, written.path, getattr(conversation, "_transcript", {})
         )
-        edit_diff_problems = validate.check_edit_diffs(conversation, written.path)
+        edit_diff_problems = validate.check_edit_diffs(
+            conversation, written.path, min_step=written.appended_from
+        )
         load = verify.pi_load(written.path, args.pi_module, write_test=args.write_test)
         pi_problems = verify.compare_with_pi(audit_result, load.report) if load.ok else []
         if not load.ok:
@@ -193,8 +221,9 @@ def cmd_convert(args) -> int:
         entry = {
             "conversation_id": conversation_id,
             "title": conversation.title,
-            "ok": audit_result.ok and not pi_problems and not transcript_problems and not edit_diff_problems and not lineage_problems,
+            "ok": audit_result.ok and not pi_problems and not transcript_problems and not edit_diff_problems and not lineage_problems and not subagent_problems,
             "session": str(written.path),
+            "state": written.state,
             "steps": len(conversation.steps),
             "source": getattr(conversation, "_load_stats", {}),
             "written": written.written,
@@ -213,6 +242,7 @@ def cmd_convert(args) -> int:
                 "report": load.report,
             },
             "subagents": subagent_manifest(tasks, subagent_files),
+            "subagentProblems": subagent_problems,
         }
         if written.skipped_images:
             sidecar = written.path.with_suffix(".skipped-images.json")
@@ -348,7 +378,6 @@ def cmd_validate(args) -> int:
             rename_tools=args.tool_rename == "pi",
             max_image_bytes=args.max_image_bytes,
             image_mode=args.images,
-            overwrite=True,
             shell_tool=None if args.shell_tool == "auto" else args.shell_tool,
             parent_session=(
                 str(path_by_id[conversation.provenance["parentConversationId"]])
@@ -360,7 +389,11 @@ def cmd_validate(args) -> int:
         counters = written.counters
         task_paths = store.task_logs(store.store_root(str(args.store) if args.store else None), conversation_id)
         tasks = collect_tasks(conversation, task_paths, counters)
-        children = write_subagent_sessions(conversation, tasks, written.path, counters, overwrite=True)
+        child_paths, child_write_problems = write_subagent_sessions(
+            conversation, tasks, written.path, counters
+        )
+        children = [child_paths[task.task_number] for task in tasks if task.task_number in child_paths]
+        children_tasks = [task for task in tasks if task.task_number in child_paths]
 
         audit_result = verify.audit(
             conversation,
@@ -381,7 +414,7 @@ def cmd_validate(args) -> int:
         edit_diff_problems = validate.check_edit_diffs(conversation, written.path)
         load = verify.pi_load(written.path, args.pi_module, write_test=True)
         pi_problems = verify.compare_with_pi(audit_result, load.report) if load.ok else [f"Pi load failed: {load.error}"]
-        child_problems = validate.check_subagent_children(children, tasks)
+        child_problems = validate.check_subagent_children(children, children_tasks) + child_write_problems
         lineage_problems = (
             validate.check_lineage(conversation, written.path)
             if conversation.provenance.get("parentConversationId") in path_by_id
@@ -464,7 +497,6 @@ def build_parser() -> argparse.ArgumentParser:
     convert.add_argument("--all", action="store_true", help="convert every conversation")
     convert.add_argument("--out", default=str(DEFAULT_OUT), help="Pi sessions directory")
     convert.add_argument("--dry-run", action="store_true")
-    convert.add_argument("--overwrite", action="store_true")
     convert.add_argument("--subagents", choices=("on", "off"), default="on")
     convert.add_argument("--tool-rename", choices=("pi", "none"), default="pi")
     convert.add_argument(

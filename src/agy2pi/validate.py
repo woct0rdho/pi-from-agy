@@ -291,8 +291,12 @@ def check_lineage(conversation: Conversation, session_path: Path) -> list[str]:
         return [f"{session_path.name}: parentSession id {parent_header.get('id')} != {parent_id}"]
     return []
 
-def check_edit_diffs(conversation: Conversation, session_path: Path) -> list[str]:
-    """Every migrated edit result must carry a Pi-renderable diff with its content."""
+def check_edit_diffs(conversation: Conversation, session_path: Path, min_step: int = 0) -> list[str]:
+    """Every migrated edit result must carry a Pi-renderable diff with its content.
+
+    `min_step` scopes the check to steps imported by the current run: a merged session
+    keeps entries written by older builds, which this build would render differently.
+    """
     calls = {call.id: call for step in conversation.steps for call in step.calls if call.id}
     details_by_call: dict[str, dict] = {}
     try:
@@ -308,21 +312,21 @@ def check_edit_diffs(conversation: Conversation, session_path: Path) -> list[str
             details_by_call[entry["message"].get("toolCallId")] = details
 
     problems: list[str] = []
-    checked = 0
     for step in conversation.steps:
-        if step.kind != "tool_result":
+        if step.kind != "tool_result" or step.idx < min_step:
             continue
         call = calls.get(step.result_call_id or "")
         if call is None:
             continue
         mapped = map_call(call, True)
         if mapped.name != "edit":
+            # `write_file` also records FileEdit lines (the whole file as additions), but
+            # Pi's write tool has no diff details, so there is nothing to compare.
             continue
         edits = mapped.arguments.get("edits")
         edit_list = edits if isinstance(edits, list) else None
         if not edits_have_change(step.file_edits, edit_list):
             continue
-        checked += 1
         details = details_by_call.get(step.result_call_id or "") or {}
         diff = details.get("diff")
         if not isinstance(diff, str) or not diff.strip():
@@ -355,6 +359,4 @@ def check_edit_diffs(conversation: Conversation, session_path: Path) -> list[str
                     else:
                         continue
                     break
-    if checked == 0 and any(step.file_edits for step in conversation.steps):
-        problems.append("no edit diffs checked despite recorded FileEdit data")
     return problems

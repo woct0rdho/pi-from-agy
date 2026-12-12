@@ -3,9 +3,14 @@
 Entry ids are deterministic (a counter) so repeated conversions are byte-stable.
 A two-phase build lets compaction entries reference the entry that starts the turn
 they interrupted without guessing.
+
+The file is merge-only: a conversion appends the steps Antigravity recorded since the
+last import and never rewrites what is already there, so entries Pi appended while the
+user continued the session survive. `session_sidecar_path` records what was imported.
 """
 
 import base64
+import hashlib
 import json
 import os
 from dataclasses import dataclass, field
@@ -21,6 +26,11 @@ from .model import Call, Conversation, Counters, Step
 PROVIDER = "antigravity"
 API = "antigravity-api"
 DEFAULT_MAX_IMAGE_BYTES = 4 * 1024 * 1024
+SIDECAR_VERSION = 1
+
+
+class SessionWriteConflict(RuntimeError):
+    """The existing file cannot be merged without guessing which entries are ours."""
 
 
 def iso_timestamp(raw: str | None, fallback: datetime | None = None) -> str:
@@ -82,6 +92,8 @@ class WriteResult:
     counters: Counters = field(default_factory=Counters)
     written: dict[str, int] = field(default_factory=dict)
     skipped_images: list[dict[str, Any]] = field(default_factory=list)
+    state: str = "created"
+    appended_from: int = 0
 
 
 class PiSessionWriter:
@@ -113,9 +125,10 @@ class PiSessionWriter:
         self.skipped_images: list[dict[str, Any]] = []
         self._next_id = 1
         self._call_by_id: dict[str, Call] = {}
-        self._last_iso = iso_timestamp(conversation.created_at)
+        self._last_iso = conversation_stamp(conversation)
         self._current_model: tuple[str, str] | None = None
         self._written: dict[str, int] = {}
+        self.step_tags: list[int | None] = []
 
     def _new_id(self) -> str:
         entry_id = f"{self._next_id:08x}"
@@ -172,13 +185,15 @@ class PiSessionWriter:
 
     def build(self) -> list[dict[str, Any]]:
         conversation = self.conversation
+        self.nodes = []
+        self.step_tags = []
         self._call_by_id = {
             call.id: call
             for step in conversation.steps
             for call in step.calls
             if call.id
         }
-        created = iso_timestamp(conversation.created_at)
+        created = conversation_stamp(conversation)
         header = {
             "type": "session",
             "version": 3,
@@ -249,6 +264,7 @@ class PiSessionWriter:
                 node.payload["_anchor"] = "retain-none"
 
         out: list[dict[str, Any]] = [header]
+        self.step_tags = [None]
         for node in self.nodes:
             payload = dict(node.payload)
             anchor = payload.pop("_anchor", None)
@@ -258,6 +274,7 @@ class PiSessionWriter:
             payload.setdefault("id", node.entry_id)
             payload.setdefault("parentId", node.parent_id)
             out.append({k: payload[k] for k in ("type", "id", "parentId", *payload.keys()) if k in payload})
+            self.step_tags.append(node.step.idx if node.step is not None else None)
         return out
 
     def _edit_details(self, step: Step) -> dict[str, Any] | None:
@@ -544,10 +561,268 @@ class PiSessionWriter:
         self._count("compactions")
 
 
+def conversation_stamp(conversation: Conversation) -> str:
+    """Stable ISO stamp for a conversation, independent of when conversion runs."""
+    return iso_timestamp(conversation.created_at, datetime(1970, 1, 1, tzinfo=timezone.utc))
+
+
 def session_file_path(base_dir: Path, conversation: Conversation) -> Path:
     folder = base_dir / mangle_cwd(conversation.cwd)
-    stamp = iso_timestamp(conversation.created_at).replace(":", "-").replace(".", "-")
+    stamp = conversation_stamp(conversation).replace(":", "-").replace(".", "-")
     return folder / f"{stamp}_{conversation.id}.jsonl"
+
+
+def session_sidecar_path(path: Path) -> Path:
+    """Where the import bookmark lives. Pi only scans `*.jsonl`, so this is ignored."""
+    return path.with_suffix(".agy2pi.json")
+
+
+def serialize_entries(entries: list[dict[str, Any]]) -> bytes:
+    return "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in entries).encode("utf-8")
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _decode_lines(data: bytes) -> list[dict[str, Any]] | None:
+    entries: list[dict[str, Any]] = []
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            entries.append(json.loads(line))
+        except json.JSONDecodeError:
+            return None
+    return entries
+
+
+def read_sidecar(path: Path) -> dict[str, Any] | None:
+    sidecar = session_sidecar_path(path)
+    if not sidecar.exists():
+        return None
+    try:
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("version") != SIDECAR_VERSION:
+        return None
+    if not isinstance(payload.get("segments"), list):
+        return None
+    return payload
+
+
+def write_sidecar(path: Path, payload: dict[str, Any]) -> None:
+    sidecar = session_sidecar_path(path)
+    tmp = sidecar.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, sidecar)
+
+
+def _segments_intact(data: bytes, segments: list[dict[str, Any]]) -> bool:
+    previous_end = 0
+    for segment in segments:
+        start = int(segment.get("start", -1))
+        end = int(segment.get("end", -1))
+        if start < previous_end or end < start or end > len(data):
+            return False
+        if _sha256(data[start:end]) != segment.get("sha256"):
+            return False
+        previous_end = end
+    return bool(segments)
+
+
+def _imported_upto(tags: list[int | None], limit: int | None = None) -> int:
+    highest = 0
+    for tag in tags[: limit if limit is not None else len(tags)]:
+        if tag is not None and tag + 1 > highest:
+            highest = tag + 1
+    return highest
+
+
+def _cut_index(tags: list[int | None], imported_upto: int) -> int:
+    for index, tag in enumerate(tags):
+        if tag is not None and tag >= imported_upto:
+            return index
+    return len(tags)
+
+
+def _free_id(used: set[str], candidate: str | None) -> str:
+    text = candidate or "1"
+    if text not in used:
+        return text
+    try:
+        value = int(text, 16)
+    except ValueError:
+        value = 1
+    while True:
+        value = (value + 1) & 0xFFFFFFFF
+        text = f"{value:08x}"
+        if text not in used:
+            return text
+
+
+def _remap_refs(entry: dict[str, Any], mapping: dict[str, str]) -> None:
+    for key in ("firstKeptEntryId", "targetId", "fromId"):
+        ref = entry.get(key)
+        if isinstance(ref, str) and ref in mapping:
+            entry[key] = mapping[ref]
+
+
+def _adopt_existing(
+    existing: bytes, entries: list[dict[str, Any]], tags: list[int | None]
+) -> dict[str, Any] | None:
+    """Recognise a session written before sidecars existed, by matching its first entries."""
+    lines = existing.split(b"\n")
+    fresh = [json.dumps(entry, ensure_ascii=False).encode("utf-8") for entry in entries]
+    matched = 0
+    while matched < len(lines) and matched < len(fresh) and lines[matched] == fresh[matched]:
+        matched += 1
+    if matched == 0:
+        return None
+    if matched < len(fresh) and matched < len(lines):
+        # Both sides have extra entries: cannot tell our tail from Pi's.
+        return None
+    prefix = b"\n".join(fresh[:matched]) + b"\n"
+    if not existing.startswith(prefix):
+        return None
+    header = json.loads(lines[0]) if lines[0].strip() else {}
+    return {
+        "version": SIDECAR_VERSION,
+        "conversationId": header.get("id"),
+        "importedUpto": _imported_upto(tags, matched),
+        "tipId": entries[matched - 1].get("id"),
+        "segments": [{"start": 0, "end": len(prefix), "sha256": _sha256(prefix)}],
+    }
+
+
+def merge_session_file(
+    path: Path,
+    entries: list[dict[str, Any]],
+    tags: list[int | None],
+    imported_upto: int,
+    conversation_id: str,
+) -> tuple[str, int, dict[str, Any], int]:
+    """Append the steps Antigravity gained since the last import, never rewriting the file.
+
+    Returns `(state, bytes_appended, sidecar, first_step)` with state one of `created`,
+    `unchanged`, `appended` (a linear continuation) or `branched` (Pi had continued the
+    session, so the new Antigravity steps become a sibling branch and a note keeps Pi's
+    line current).
+    """
+    if not path.exists():
+        data = serialize_entries(entries)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".jsonl.tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+        sidecar = {
+            "version": SIDECAR_VERSION,
+            "conversationId": conversation_id,
+            "importedUpto": imported_upto,
+            "tipId": entries[-1]["id"] if entries else None,
+            "segments": [{"start": 0, "end": len(data), "sha256": _sha256(data)}],
+        }
+        return "created", len(data), sidecar, 0
+
+    existing = path.read_bytes()
+    sidecar = read_sidecar(path)
+    if sidecar is None or not _segments_intact(existing, sidecar.get("segments") or []):
+        adopted = _adopt_existing(existing, entries, tags)
+        if adopted is None:
+            raise SessionWriteConflict(
+                f"{path.name}: the existing session is not recognisable as a previous import "
+                "(its imported entries were changed), so it was left untouched"
+            )
+        sidecar = adopted
+
+    if sidecar.get("importedUpto", 0) >= imported_upto:
+        return "unchanged", 0, sidecar, int(sidecar.get("importedUpto", 0))
+
+    cut = _cut_index(tags, int(sidecar.get("importedUpto", 0)))
+    segment = entries[cut:]
+    if not segment:
+        # Every new step produced no entries (empty planner steps, for example):
+        # remember that they were processed so the next run does not rebuild for them.
+        sidecar["importedUpto"] = imported_upto
+        return "unchanged", 0, sidecar, imported_upto
+    first_step = next((tag for tag in tags[cut:] if tag is not None), imported_upto)
+
+    existing_entries = _decode_lines(existing) or []
+    used = {entry["id"] for entry in existing_entries if isinstance(entry.get("id"), str)}
+    mapping: dict[str, str] = {}
+    appended: list[dict[str, Any]] = []
+    parent = sidecar.get("tipId")
+    for entry in segment:
+        new_id = _free_id(used, entry.get("id"))
+        used.add(new_id)
+        mapping[entry["id"]] = new_id
+        copy = dict(entry)
+        copy["id"] = new_id
+        copy["parentId"] = parent
+        parent = new_id
+        appended.append(copy)
+    for entry in appended:
+        _remap_refs(entry, mapping)
+        anchor = entry.get("firstKeptEntryId")
+        if isinstance(anchor, str) and anchor not in used:
+            entry["firstKeptEntryId"] = sidecar.get("tipId") or entry["id"]
+
+    tail_start = int(sidecar["segments"][-1]["end"])
+    tail = existing[tail_start:]
+    tail_entries = _decode_lines(tail) if tail.strip() else []
+    payload = serialize_entries(appended)
+    if tail_entries:
+        # Pi continued the session. Keep that line current by noting the new sibling branch
+        # instead of leaving Pi on the Antigravity branch.
+        note = {
+            "type": "custom",
+            "customType": "agy.merge",
+            "data": {
+                "conversationId": conversation_id,
+                "newSteps": {
+                    "first": int(sidecar["importedUpto"]),
+                    "last": imported_upto - 1,
+                    "count": imported_upto - int(sidecar["importedUpto"]),
+                },
+                "branchFrom": sidecar.get("tipId"),
+                "branchTip": appended[-1]["id"],
+            },
+            "timestamp": appended[-1].get("timestamp") or appended[0].get("timestamp") or "",
+            "id": _free_id(used, "ffffffff"),
+            "parentId": tail_entries[-1].get("id"),
+        }
+        payload += serialize_entries([note])
+    with path.open("ab") as handle:
+        handle.write(payload)
+
+    sidecar["segments"].append(
+        {"start": len(existing), "end": len(existing) + len(payload), "sha256": _sha256(payload)}
+    )
+    sidecar["importedUpto"] = imported_upto
+    sidecar["tipId"] = appended[-1]["id"]
+    return ("branched" if tail_entries else "appended"), len(payload), sidecar, first_step
+
+
+def record_children(parent_path: Path, children: dict[int, Path]) -> None:
+    """Remember the hash of every child session we wrote, so later runs can tell them apart."""
+    sidecar = read_sidecar(parent_path)
+    if sidecar is None:
+        return
+    recorded = {}
+    for task, path in children.items():
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        recorded[str(task)] = {"bytes": len(data), "sha256": _sha256(data)}
+    if recorded or "children" in sidecar:
+        sidecar["children"] = recorded
+        write_sidecar(parent_path, sidecar)
 
 
 def write_session(
@@ -557,11 +832,11 @@ def write_session(
     rename_tools: bool = True,
     max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
     image_mode: str = "reference",
-    overwrite: bool = False,
     subagent_note: str | None = None,
     shell_tool: str | None = None,
     parent_session: str | None = None,
 ) -> WriteResult:
+    """Merge one conversation into its Pi session. `state` is created/unchanged/appended/branched."""
     writer = PiSessionWriter(
         conversation,
         rename_tools=rename_tools,
@@ -572,19 +847,18 @@ def write_session(
         parent_session=parent_session,
     )
     entries = writer.build()
+    tags = list(writer.step_tags)
+    imported_upto = max((step.idx for step in conversation.steps), default=-1) + 1
     path = session_file_path(base_dir, conversation)
-    if path.exists() and not overwrite:
-        raise FileExistsError(f"refusing to overwrite existing session: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".jsonl.tmp")
-    with tmp.open("w", encoding="utf-8", newline="\n") as handle:
-        for entry in entries:
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
+    state, _appended, sidecar, first_step = merge_session_file(path, entries, tags, imported_upto, conversation.id)
+    if read_sidecar(path) != sidecar:
+        write_sidecar(path, sidecar)
     return WriteResult(
         path=path,
         entries=entries,
         counters=writer.counters,
         written=dict(writer._written),
         skipped_images=list(writer.skipped_images),
+        state=state,
+        appended_from=first_step if state in ("appended", "branched") else 0,
     )
