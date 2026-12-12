@@ -1,0 +1,246 @@
+"""Tests for agy2pi: readers, mapping, writer, compaction anchors, subagents, Pi load."""
+
+import base64
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from fixture import CONVERSATION_ID, SIGNATURE_BYTES, TASK_NUMBER, build_store  # noqa: E402
+
+from agy2pi import store, verify  # noqa: E402
+from agy2pi.conversation import load_conversation  # noqa: E402
+from agy2pi.map_tools import map_call, split_model  # noqa: E402
+from agy2pi.model import Call  # noqa: E402
+from agy2pi.pi_writer import mangle_cwd, write_session  # noqa: E402
+from agy2pi.subagents import collect_tasks, write_subagent_sessions  # noqa: E402
+
+
+@pytest.fixture()
+def fixture_store(tmp_path):
+    root = tmp_path / "store"
+    info = build_store(root)
+    yield info
+
+
+def _read_entries(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+# --- unit -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "runtime,expected",
+    [
+        ("gemini-4-neon-high", ("gemini-4-neon", "high")),
+        ("gemini-4-hydrogen-tiered-high", ("gemini-4-hydrogen", "high")),
+        ("gemini-3.7-flash-tiered", ("gemini-3.7-flash", None)),
+        ("claude-sonnet-4-6", ("claude-sonnet-4-6", None)),
+        ("gemini-4-neon-xhigh", ("gemini-4-neon", "xhigh")),
+    ],
+)
+def test_split_model(runtime, expected):
+    assert split_model(runtime) == expected
+
+
+def test_map_call_renames_and_keeps_source_fields():
+    read = map_call(Call(id="c1", name="read_file", arguments={"Path": "a.ts", "StartLine": 10, "EndLine": 19}), True)
+    assert read.name == "read"
+    assert read.arguments == {"path": "a.ts", "offset": 10, "limit": 10}
+
+    run = map_call(Call(id="c2", name="run_command", arguments={"CommandLine": "ls", "WaitMsBeforeAsync": 5000}), True)
+    assert run.name == "powershell"
+    assert run.arguments["command"] == "ls"
+    assert run.arguments["_agy"] == {"WaitMsBeforeAsync": 5000}
+
+    edit = map_call(Call(id="c3", name="edit_file", arguments={"Path": "a.ts", "Target": "x", "Replacement": "y"}), True)
+    assert edit.name == "edit"
+    assert edit.arguments == {"path": "a.ts", "edits": [{"oldText": "x", "newText": "y"}]}
+
+    untouched = map_call(Call(id="c4", name="update_steps", arguments={"steps": []}), True)
+    assert untouched.name == "update_steps"
+
+    verbatim = map_call(Call(id="c5", name="read_file", arguments={"Path": "a.ts"}), False)
+    assert verbatim.name == "read_file"
+    assert verbatim.arguments == {"Path": "a.ts"}
+
+
+def test_mangle_cwd_matches_pi_layout():
+    assert mangle_cwd(r"C:\pi-antigravity") == "--C--pi-antigravity--"
+    assert mangle_cwd("/home/user/project") == "--home-user-project--"
+
+
+# --- end to end -------------------------------------------------------------
+
+
+def test_conversion_preserves_everything(fixture_store, tmp_path):
+    root = fixture_store["root"]
+    conversation, stats = load_conversation(CONVERSATION_ID, root=root)
+    assert stats["read"]["rows"] == fixture_store["steps"]
+    written = write_session(conversation, tmp_path / "sessions", image_mode="inline")
+    entries = _read_entries(written.path)
+
+    header = entries[0]
+    assert header["type"] == "session"
+    assert header["version"] == 3
+    assert header["id"] == CONVERSATION_ID
+    assert header["cwd"] == str(root)
+
+    types = [entry["type"] for entry in entries]
+    assert types.count("compaction") == 1
+    assert types.count("custom_message") == 1
+    assert types.count("model_change") == 2  # high tier, then xhigh tier
+    assert types.count("thinking_level_change") == 2
+
+    # user turn
+    user = next(e for e in entries if e["type"] == "message" and e["message"]["role"] == "user")
+    assert user["message"]["content"] == "Please inspect the fixture."
+
+    # thinking + signed tool call, renamed to Pi vocabulary
+    assistant = next(
+        e
+        for e in entries
+        if e["type"] == "message"
+        and e["message"]["role"] == "assistant"
+        and e["message"]["content"][0]["type"] == "thinking"
+    )
+    content = assistant["message"]["content"]
+    assert content[0] == {"type": "thinking", "thinking": "I will read the fixture file first."}
+    call = content[1]
+    assert call["type"] == "toolCall"
+    assert call["name"] == "read"
+    assert call["id"] == "call_read_1"
+    assert base64.b64decode(call["thoughtSignature"]) == SIGNATURE_BYTES
+    assert assistant["message"]["model"] == "gemini-4-neon"
+    assert assistant["message"]["responseModel"] == "gemini-4-neon-high"
+    assert assistant["message"]["stopReason"] == "toolUse"
+    assert assistant["message"]["usage"]["input"] == 100
+
+    # tool results, including the orphan whose call had to be recorded explicitly
+    results = [e for e in entries if e["type"] == "message" and e["message"]["role"] == "toolResult"]
+    assert len(results) == 3
+    paired_ids = {
+        block["id"]
+        for entry in entries
+        if entry["type"] == "message" and entry["message"]["role"] == "assistant"
+        for block in entry["message"]["content"]
+        if block["type"] == "toolCall"
+    }
+    for result in results:
+        assert result["message"]["toolCallId"] in paired_ids
+    image_result = next(r for r in results if r["message"]["toolCallId"] == "call_image_1")
+    assert any(block["type"] == "image" for block in image_result["message"]["content"])
+
+    # compaction: wrapper stripped, anchor resolves to the turn in progress
+    compaction = next(e for e in entries if e["type"] == "compaction")
+    assert "<summary>" not in compaction["summary"]
+    assert compaction["summary"].startswith("## Goal")
+    assert compaction["tokensBefore"] == 7900
+    assert compaction["details"]["agy"]["summarySource"] == "db"
+    entry_ids = {e.get("id") for e in entries if isinstance(e.get("id"), str)}
+    assert compaction["firstKeptEntryId"] in entry_ids
+    anchor_entry = next(e for e in entries if e.get("id") == compaction["firstKeptEntryId"])
+    assert anchor_entry["type"] == "custom_message" or anchor_entry["message"]["role"] == "user"
+
+    # provenance entries for system message, notice and checkpoint wrapper
+    custom_types = {e["customType"] for e in entries if e["type"] == "custom"}
+    assert {"agy.migration", "agy.checkpoint", "agy.notice"} <= custom_types
+
+
+def test_audit_and_pi_load_agree(fixture_store, tmp_path):
+    root = fixture_store["root"]
+    conversation, _ = load_conversation(CONVERSATION_ID, root=root)
+    written = write_session(conversation, tmp_path / "sessions", image_mode="inline")
+
+    result = verify.audit(conversation, written.path, written.written)
+    assert result.ok, result.problems
+
+    load = verify.pi_load(written.path)
+    if not load.ok:
+        pytest.skip(f"Pi SessionManager unavailable: {load.error}")
+    report = load.report
+    assert report["jsonErrors"] == 0
+    assert report["thinkingBlocks"] == 1
+    assert report["toolCalls"] == result.session["tool_calls"]
+    assert report["unpairedResults"] == 0
+    assert report["contextMessages"] > 0
+    assert report["compactions"][0]["firstKeptResolves"] is True
+    assert report["compactions"][0]["summaryStartsWithSummaryTag"] is False
+    assert verify.compare_with_pi(result, report) == []
+
+
+def test_reference_mode_records_image_paths(fixture_store, tmp_path):
+    root = fixture_store["root"]
+    conversation, _ = load_conversation(CONVERSATION_ID, root=root)
+    written = write_session(conversation, tmp_path / "sessions", image_mode="reference")
+    entries = _read_entries(written.path)
+    references = [e for e in entries if e.get("customType") == "agy.image"]
+    assert len(references) == 1
+    images = references[0]["data"]["images"]
+    assert images[0]["path"].endswith("step_6_media_0.png")
+    assert images[0]["bytes"] > 0
+
+    result = verify.audit(conversation, written.path, written.written, expect_images=0)
+    assert result.ok, result.problems
+    load = verify.pi_load(written.path)
+    if load.ok:
+        assert load.report["contextMessages"] > 0
+
+
+def test_audit_flags_a_lost_signature(fixture_store, tmp_path):
+    root = fixture_store["root"]
+    conversation, _ = load_conversation(CONVERSATION_ID, root=root)
+    written = write_session(conversation, tmp_path / "sessions")
+    damaged = written.path.with_name("damaged.jsonl")
+    lines = written.path.read_text(encoding="utf-8").splitlines()
+    target = None
+    for index, line in enumerate(lines):
+        entry = json.loads(line)
+        if entry.get("type") != "message" or entry["message"]["role"] != "assistant":
+            continue
+        if any(block.get("type") == "toolCall" and block.get("thoughtSignature") for block in entry["message"]["content"]):
+            target = index
+            break
+    assert target is not None
+    payload = json.loads(lines[target])
+    for block in payload["message"]["content"]:
+        if block.get("type") == "toolCall":
+            block.pop("thoughtSignature", None)
+    lines[target] = json.dumps(payload, ensure_ascii=False)
+    damaged.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    result = verify.audit(conversation, damaged, {})
+    assert not result.ok
+    assert any("tool_calls_with_signature" in problem for problem in result.problems)
+
+
+def test_subagent_child_sessions(fixture_store, tmp_path):
+    root = fixture_store["root"]
+    conversation, _ = load_conversation(CONVERSATION_ID, root=root)
+    written = write_session(conversation, tmp_path / "sessions")
+
+    counters = conversation_counters = written.counters
+    tasks = collect_tasks(conversation, store.task_logs(root, CONVERSATION_ID), counters)
+    assert len(tasks) == 1
+    assert tasks[0].task_number == TASK_NUMBER
+    assert tasks[0].brief and "fixture" in tasks[0].brief.lower()
+
+    children = write_subagent_sessions(conversation, tasks, written.path, counters)
+    assert len(children) == 1
+    child_entries = _read_entries(children[0])
+    assert child_entries[0]["parentSession"] == str(written.path)
+    names = [e.get("name") for e in child_entries if e["type"] == "session_info"]
+    assert names == [f"subagent task-{TASK_NUMBER}"]
+    roles = [e["message"]["role"] for e in child_entries if e["type"] == "message"]
+    assert roles == ["user", "assistant"]
+    assistant = next(e for e in child_entries if e["type"] == "message" and e["message"]["role"] == "assistant")
+    assert assistant["message"]["content"][0]["text"].startswith("subagent finished")
+    load = verify.pi_load(children[0])
+    if load.ok:
+        assert load.report["contextMessages"] == 2
+    assert conversation_counters.conversions.get("subagent_sessions") == 1
