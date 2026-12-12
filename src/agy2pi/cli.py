@@ -184,6 +184,7 @@ def cmd_convert(args) -> int:
         transcript_problems = validate.check_transcript_alignment(
             conversation, written.path, getattr(conversation, "_transcript", {})
         )
+        edit_diff_problems = validate.check_edit_diffs(conversation, written.path)
         load = verify.pi_load(written.path, args.pi_module, write_test=args.write_test)
         pi_problems = verify.compare_with_pi(audit_result, load.report) if load.ok else []
         if not load.ok:
@@ -192,7 +193,7 @@ def cmd_convert(args) -> int:
         entry = {
             "conversation_id": conversation_id,
             "title": conversation.title,
-            "ok": audit_result.ok and not pi_problems and not transcript_problems and not lineage_problems,
+            "ok": audit_result.ok and not pi_problems and not transcript_problems and not edit_diff_problems and not lineage_problems,
             "session": str(written.path),
             "steps": len(conversation.steps),
             "source": getattr(conversation, "_load_stats", {}),
@@ -204,6 +205,7 @@ def cmd_convert(args) -> int:
             },
             "audit": audit_result.as_dict(),
             "transcript": {"ok": not transcript_problems, "problems": transcript_problems},
+            "editDiffs": {"ok": not edit_diff_problems, "problems": edit_diff_problems},
             "lineage": {"parentConversationId": conversation.provenance.get("parentConversationId"), "problems": lineage_problems},
             "pi": {
                 "ok": load.ok,
@@ -273,8 +275,10 @@ def cmd_audit(args) -> int:
     transcript_problems = validate.check_transcript_alignment(
         conversation, path, getattr(conversation, "_transcript", {})
     )
-    if transcript_problems:
+    edit_diff_problems = validate.check_edit_diffs(conversation, path)
+    if transcript_problems or edit_diff_problems:
         result.problems.extend(transcript_problems)
+        result.problems.extend(edit_diff_problems)
         result.ok = False
     load = verify.pi_load(path, args.pi_module)
     if load.ok:
@@ -282,6 +286,7 @@ def cmd_audit(args) -> int:
         result.ok = not result.problems
     payload = result.as_dict()
     payload["transcript"] = {"ok": not transcript_problems, "problems": transcript_problems}
+    payload["editDiffs"] = {"ok": not edit_diff_problems, "problems": edit_diff_problems}
     payload["pi"] = {"ok": load.ok, "error": load.error, "report": load.report}
     _print(payload, True)
     return 0 if result.ok else 1
@@ -373,6 +378,7 @@ def cmd_validate(args) -> int:
         transcript_problems = validate.check_transcript_alignment(
             conversation, written.path, getattr(conversation, "_transcript", {})
         )
+        edit_diff_problems = validate.check_edit_diffs(conversation, written.path)
         load = verify.pi_load(written.path, args.pi_module, write_test=True)
         pi_problems = verify.compare_with_pi(audit_result, load.report) if load.ok else [f"Pi load failed: {load.error}"]
         child_problems = validate.check_subagent_children(children, tasks)
@@ -397,6 +403,7 @@ def cmd_validate(args) -> int:
             audit_result.ok
             and content.ok
             and not transcript_problems
+            and not edit_diff_problems
             and load.ok
             and not pi_problems
             and not child_problems
@@ -418,6 +425,7 @@ def cmd_validate(args) -> int:
                 "audit": {"ok": audit_result.ok, "problems": audit_result.problems, "source": audit_result.source, "session": audit_result.session},
                 "content": content.as_dict(),
                 "transcript": {"ok": not transcript_problems, "problems": transcript_problems},
+                "editDiffs": {"ok": not edit_diff_problems, "problems": edit_diff_problems},
                 "pi": {"ok": load.ok, "problems": pi_problems, "contextMessages": (load.report or {}).get("contextMessages"), "writeTest": (load.report or {}).get("writeTest"), "report": load.report},
                 "subagents": {"count": len(children), "problems": child_problems, "childLoads": child_loads},
                 "lineage": {"parentConversationId": conversation.provenance.get("parentConversationId"), "problems": lineage_problems},

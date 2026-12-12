@@ -15,9 +15,10 @@ from fixture import CONVERSATION_ID, SIGNATURE_BYTES, TASK_NUMBER, build_store  
 
 from agy2pi import store, verify  # noqa: E402
 from agy2pi.cli import _order_targets  # noqa: E402
+from agy2pi.edit_diff import build_edit_diff, render_file_edits  # noqa: E402
 from agy2pi.conversation import load_conversation  # noqa: E402
 from agy2pi.map_tools import map_call, split_model  # noqa: E402
-from agy2pi.model import Call  # noqa: E402
+from agy2pi.model import Call, Conversation, Step  # noqa: E402
 from agy2pi.pi_writer import mangle_cwd, write_session  # noqa: E402
 from agy2pi.reader import _decode_notice, _decode_user_text, load_transcript  # noqa: E402
 from agy2pi.subagents import collect_tasks, write_subagent_sessions  # noqa: E402
@@ -114,6 +115,39 @@ def test_uri_to_path_keeps_platform_absolute_paths():
         assert store.uri_to_path("file:///home/user/My%20Project") == "/home/user/My Project"
         assert store.uri_to_path("/home/user/project") == "/home/user/project"
     assert store.uri_to_path("") == ""
+
+
+def test_build_edit_diff_contains_the_changed_text():
+    diff, patch, first = build_edit_diff(
+        [{"oldText": "alpha\nbeta\ngamma", "newText": "alpha\nBETA\ngamma"}],
+        "example.py",
+        10,
+    )
+    assert "-  11 beta" in diff
+    assert "+  11 BETA" in diff
+    assert "   10 alpha" in diff
+    assert first == 11
+    assert "--- example.py" in patch
+
+
+def test_file_edit_line_types_become_pi_diff_lines():
+    diff, patch, first = render_file_edits(
+        [
+            {
+                "path": "example.py",
+                "lineCount": 4,
+                "lines": [
+                    {"type": 3, "text": "a"},
+                    {"type": 2, "text": "b"},
+                    {"type": 1, "text": "c"},
+                    {"type": 3, "text": "d"},
+                ],
+            }
+        ]
+    )
+    assert diff.splitlines() == ["    1 a", "-   2 b", "+   2 c", "    3 d"]
+    assert first == 2
+    assert "--- example.py" in patch
 
 
 def test_transcript_keeps_retry_errors_with_the_latest_result(tmp_path):
@@ -398,3 +432,103 @@ def test_subagent_child_sessions(fixture_store, tmp_path):
     if load.ok:
         assert load.report["contextMessages"] == 2
     assert conversation_counters.conversions.get("subagent_sessions") == 1
+
+def test_edit_result_gets_a_pi_renderable_diff(tmp_path):
+    conversation = Conversation(
+        id="edit-session",
+        title="edit",
+        cwd=str(tmp_path),
+        cwd_original=None,
+        created_at="2026-01-01T00:00:00Z",
+        updated_at=None,
+        steps=[
+            Step(
+                idx=0,
+                kind="planner",
+                status=3,
+                created_at="2026-01-01T00:00:01Z",
+                calls=[
+                    Call(
+                        id="call_edit_1",
+                        name="edit_file",
+                        arguments={"Path": "a.py", "Target": "old\nvalue", "Replacement": "new\nvalue"},
+                    )
+                ],
+            ),
+            Step(
+                idx=1,
+                kind="tool_result",
+                status=3,
+                created_at="2026-01-01T00:00:02Z",
+                text="Made 1 replacement in a.py starting at line 4",
+                result_call_id="call_edit_1",
+                result_call_name="edit_file",
+            ),
+        ],
+    )
+    written = write_session(conversation, tmp_path / "sessions")
+    result = next(
+        entry for entry in _read_entries(written.path) if entry.get("type") == "message" and entry["message"]["role"] == "toolResult"
+    )
+    details = result["message"]["details"]
+    assert details["agy"]["editDiffSource"] == "arguments"
+    assert "-   4 old" in details["diff"]
+    assert "+   4 new" in details["diff"]
+    assert "--- a.py" in details["patch"]
+
+
+def test_file_edit_data_takes_priority_over_arguments(tmp_path):
+    conversation = Conversation(
+        id="edit-fileedit",
+        title="edit",
+        cwd=str(tmp_path),
+        cwd_original=None,
+        created_at="2026-01-01T00:00:00Z",
+        updated_at=None,
+        steps=[
+            Step(
+                idx=0,
+                kind="planner",
+                status=3,
+                created_at="2026-01-01T00:00:01Z",
+                calls=[
+                    Call(
+                        id="call_edit_2",
+                        name="edit_file",
+                        arguments={"Path": "a.py", "Target": "x", "Replacement": "y"},
+                    )
+                ],
+            ),
+            Step(
+                idx=1,
+                kind="tool_result",
+                status=3,
+                created_at="2026-01-01T00:00:02Z",
+                text="Edited a.py",
+                result_call_id="call_edit_2",
+                result_call_name="edit_file",
+                file_edits=[
+                    {
+                        "path": "a.py",
+                        "lineCount": 3,
+                        "added": 1,
+                        "removed": 1,
+                        "lines": [
+                            {"type": 3, "text": "before"},
+                            {"type": 2, "text": "old"},
+                            {"type": 1, "text": "new"},
+                            {"type": 3, "text": "after"},
+                        ],
+                    }
+                ],
+            ),
+        ],
+    )
+    written = write_session(conversation, tmp_path / "sessions")
+    result = next(
+        entry for entry in _read_entries(written.path) if entry.get("type") == "message" and entry["message"]["role"] == "toolResult"
+    )
+    details = result["message"]["details"]
+    assert details["agy"]["editDiffSource"] == "fileEdit"
+    assert details["diff"].splitlines() == ["    1 before", "-   2 old", "+   2 new", "    3 after"]
+    assert details["firstChangedLine"] == 2

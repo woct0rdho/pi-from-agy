@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .edit_diff import build_edit_diff, render_file_edits, start_line_from_result
 from .images import IMAGE_MODES, reference_entry, resolve_image
 from .map_tools import DEFAULT_SHELL_TOOL, SHELL_TOOLS, map_call, split_model
 from .model import Call, Conversation, Counters, Step
@@ -111,6 +112,7 @@ class PiSessionWriter:
         self.nodes: list[_Node] = []
         self.skipped_images: list[dict[str, Any]] = []
         self._next_id = 1
+        self._call_by_id: dict[str, Call] = {}
         self._last_iso = iso_timestamp(conversation.created_at)
         self._current_model: tuple[str, str] | None = None
         self._written: dict[str, int] = {}
@@ -170,6 +172,12 @@ class PiSessionWriter:
 
     def build(self) -> list[dict[str, Any]]:
         conversation = self.conversation
+        self._call_by_id = {
+            call.id: call
+            for step in conversation.steps
+            for call in step.calls
+            if call.id
+        }
         created = iso_timestamp(conversation.created_at)
         header = {
             "type": "session",
@@ -252,6 +260,39 @@ class PiSessionWriter:
             out.append({k: payload[k] for k in ("type", "id", "parentId", *payload.keys()) if k in payload})
         return out
 
+    def _edit_details(self, step: Step) -> dict[str, Any] | None:
+        """Build Pi edit details from agy's FileEdit line list or the call arguments."""
+        call = self._call_by_id.get(step.result_call_id or "")
+        if call is None:
+            return None
+        mapped = map_call(call, True, self.shell_tool)
+        if mapped.name != "edit":
+            return None
+        path = mapped.arguments.get("path")
+        edits = mapped.arguments.get("edits")
+        if step.file_edits:
+            diff, patch, first = render_file_edits(step.file_edits)
+            if diff:
+                return {
+                    "diff": diff,
+                    "patch": patch,
+                    "firstChangedLine": first,
+                    "source": "fileEdit",
+                    "path": path or step.file_edits[0].get("path"),
+                }
+        if isinstance(edits, list) and edits:
+            start = start_line_from_result(step.text, len(edits))
+            diff, patch, first = build_edit_diff(edits, path or "", start)
+            if diff:
+                return {
+                    "diff": diff,
+                    "patch": patch,
+                    "firstChangedLine": first,
+                    "source": "arguments",
+                    "path": path,
+                }
+        return None
+
     def _emit_step(self, step: Step, push) -> None:
         stamp = self._stamp(step)
         for position, error in enumerate(step.transcript_errors):
@@ -305,6 +346,23 @@ class PiSessionWriter:
             if not blocks:
                 blocks.append({"type": "text", "text": "(no output)"})
                 self.counters.drop("empty tool result replaced with placeholder")
+            details: dict[str, Any] = {}
+            agy_details: dict[str, Any] = {}
+            edit_details = self._edit_details(step)
+            if edit_details is not None:
+                details["diff"] = edit_details["diff"]
+                details["patch"] = edit_details["patch"]
+                if edit_details.get("firstChangedLine") is not None:
+                    details["firstChangedLine"] = edit_details["firstChangedLine"]
+                agy_details["editDiffSource"] = edit_details["source"]
+                agy_details["editPath"] = edit_details.get("path")
+                self._count("edit_diffs")
+                self._count(f"edit_diffs_{edit_details['source']}")
+            if step.output_path:
+                agy_details["outputPath"] = step.output_path
+                agy_details["outputBytes"] = step.output_bytes
+            if agy_details:
+                details["agy"] = agy_details
             push(
                 {
                     "type": "message",
@@ -315,18 +373,7 @@ class PiSessionWriter:
                         "toolName": step.result_call_name or "unknown_tool",
                         "content": blocks,
                         "isError": bool(step.is_error),
-                        **(
-                            {
-                                "details": {
-                                    "agy": {
-                                        "outputPath": step.output_path,
-                                        "outputBytes": step.output_bytes,
-                                    }
-                                }
-                            }
-                            if step.output_path
-                            else {}
-                        ),
+                        **({"details": details} if details else {}),
                         "timestamp": epoch_ms(stamp),
                     },
                 },

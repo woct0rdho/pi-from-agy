@@ -33,6 +33,7 @@ On Windows PowerShell the only difference is `$Env:PYTHONPATH = 'C:\pi-from-agy\
 | thinking text (`f20.f3`) | content block `{type: "thinking"}` |
 | tool call (`f20.f7`) | content block `{type: "toolCall"}` with `thoughtSignature` = base64 of the raw signature bytes |
 | tool result (`step_type 132`) | `message` role `toolResult`, paired by call id, with images and `details.agy.outputPath` when the full output was saved |
+| edit result (`f140.f2.f6`, typed `FileEdit`) | `toolResult.details.diff` / `patch` / `firstChangedLine` in Pi's native display format. 604 results decode agy's exact line list, 370 use the recorded call arguments as a fallback |
 | transcript retry/failure records | `custom` entry `agy.transcriptError` (provenance. All 111 preserved, never invented into context) |
 | system notice (`step_type 101`, e.g. "Task ... finished") | `custom_message` with `customType: "antigravity.system"`, `display: false` (stays in context) |
 | quota / limit notice (`step_type 17`) | `custom` entry `agy.notice` with decoded text, detail and HTTP/error code (not in context) |
@@ -48,6 +49,8 @@ On Windows PowerShell the only difference is `$Env:PYTHONPATH = 'C:\pi-from-agy\
 | `parent_references`, `trajectory_meta`, `trajectory_metadata_blob` | decoded lineage/workspace/git provenance in `agy.migration.data.lineage` (`rawBase64` keeps the original blob) |
 
 Tool calls are renamed to Pi vocabulary by default - `run_command`->`bash` on POSIX / `powershell` on Windows (`--shell-tool` overrides), `read_file`->`read`, `write_file`->`write`, `edit_file`->`edit` - with arguments mapped (`{Path, StartLine, EndLine}` -> `{path, offset, limit}`, `{Path, Target, Replacement}` and multi-edit `{Path, Edits:[...]}` -> `{path, edits:[{oldText,newText}]}`, `{CommandLine, TimeoutMs}` -> `{command, timeout:<seconds>}`). Unmapped fields are kept under `_agy`, unknown tools keep their exact names and arguments, and `--tool-rename none` preserves everything verbatim. `update_steps` and `manage_task` have no Pi builtin and are kept as recorded, because dropping a call would corrupt the transcript.
+
+Edit calls are the one place where a naive migration looks correct in the JSONL but looks empty in Pi's TUI. Pi's `edit` renderer shows `ToolResultMessage.details.diff`. A live Pi run gets it from `generateEditDiff`, while a migrated session has no file snapshot at that point. agy stores the content in two places: the recorded tool-call arguments always carry `Target`/`Replacement` or `Edits`, and 604 of 975 successful edit results carry a typed `FileEdit` in `f140.f2.f6` with the complete old/new line list (type 3 = context, 2 = removed, 1 = added). The writer decodes that line list first, falls back to the call arguments for the remaining edits, and writes the diff into the tool result. The same content is therefore visible in Pi with real line numbers and context, without inventing anything.
 
 ## Thinking and encrypted signatures
 
@@ -147,6 +150,8 @@ Verified protobuf field map:
 | generic tool (`f140`) | repeated `f1` argument-map entries (duplicates of the call arguments, used for recovery), `f2` result envelope. Older stores put text at `f2.f1`, newer stores nest it (`f2.f3.f10.f3...`) |
 | notice (`f24`) | `f3` envelope: `f1` short text, `f2` error text, `f3` full detail, `f7` code |
 | checkpoint (`f30`) | `f1` subtype 12, `f5` summary text, `f11` counters, `f12` own step index, `f14` artifact refs (`f1` name, `f3` URI, `f6.f2` description) |
+| generic result envelope (`f140.f2`) | `f1` rendered result text, `f3` status/tool metadata, `f6` typed `FileEdit`, `f7` full-output URI |
+| `FileEdit` (`f140.f2.f6`) | `f1` type URL `type.googleapis.com/exa.cortex.core.tools.FileEdit`, `f2.f2` path, `f2.f3.f3` repeated line `{f1 text, f2 type}`, `f2.f4` added/removed counts |
 | metadata (`f5`) | `f4` the call a tool result answers (id + name), `f12` conversation id, `f20` trajectory/step/conversation identity |
 
 Transcript mirror records (`transcript_full.jsonl`) carry `step_index`, `source`, `type` (`USER_INPUT` / `PLANNER_RESPONSE` / `GENERIC` / `SYSTEM_MESSAGE` / `CHECKPOINT` / `ERROR_MESSAGE`), `status`, `created_at`, `model`, `input_tokens`, `cache_read_tokens`, `output_tokens`, `thinking`, `tool_calls`, `content`, `media`, and `error`. `source` is informational. `error` is preserved as `agy.transcriptError`. `transcript.jsonl` is the same log without thinking and is not needed.
@@ -193,7 +198,7 @@ pi-from-agy/
 |  |- acp.py                     optional `agy acp` replay cross-check
 |  |- pi_verify.mjs              loads a session with Pi's own SessionManager
 |  *- cli.py                     list / convert / verify / audit / acp-check / validate
-*- tests/                        synthetic fixture store + 21 pytest cases
+*- tests/                        synthetic fixture store + 25 pytest cases
 ```
 
 ## Fidelity and safety rules
@@ -210,17 +215,18 @@ pi-from-agy/
 
 ## Validation
 
-Every `convert`/`validate` runs five independent checks:
+Every `convert`/`validate` runs six independent checks:
 - Structural audit - counts and totals against the source: user/assistant messages, tool calls and results, thinking blocks and their total characters, signature count and total bytes, compaction count and summary characters, images, tool-output references, checkpoint artifacts, and transcript retry records.
 - Verbatim content lookup - each source string looked up in the produced file: user texts, assistant texts, thinking traces, tool-call name/argument/signature pairs (by call id), tool results and system notices, compaction summaries, and signature blobs compared as bytes.
 - Transcript alignment - every migrated tool result, user prompt, system notice, assistant text and checkpoint summary is compared with the independent `transcript_full.jsonl` rendering. This is what exposed the Linux nested-payload corruption.
+- Edit rendering - every changed edit result must carry `details.diff` and `details.patch`, and the old/new content must actually appear in the diff. This is what makes edit calls visible in Pi rather than only looking correct in JSONL.
 - Child-session content - every task child is checked for its brief, its full task log, its `agy.subagent` provenance and its `parentSession`. Every non-empty nested conversation is checked against its converted parent.
 - Pi round-trip - Pi's own `SessionManager` opens the file, `buildSessionContext()` is non-empty with sane `contextRoles`, no tool result is unpaired, entry ids are unique and parents resolve, compaction anchors resolve and summaries are not double-wrapped. With `--write-test` Pi also appends a message to a copy and re-opens it.
 - `agy acp` cross-check (optional, local, no model calls) - the replay counts must match the database-derived events, or be reported as observations for compacted conversations.
 
-Linux migration result (24 conversations, 3 empty): all 21 parent sessions and all 250 task children exist. The 21 parents contain 118 user messages, 3,502 assistant messages, 2,086 thinking blocks, 6,774 tool calls, 6,774 tool results, 291 system messages, 30 compactions, 2,336 signatures / 6,619,374 bytes, 4 media references, 3,882 full-output references and 111 retry-error provenance entries. Content lookup verified 118 user texts, 288 assistant texts, 2,086 thinking traces, 6,774 call name/argument pairs, 7,065 result/system texts, 30 summaries and 2,336 signature blobs with zero misses.
+Linux migration result (24 conversations, 3 empty): all 21 parent sessions and all 250 task children exist. The 21 parents contain 118 user messages, 3,502 assistant messages, 2,086 thinking blocks, 6,774 tool calls, 6,774 tool results, 291 system messages, 30 compactions, 2,336 signatures / 6,619,374 bytes, 4 media references, 3,882 full-output references, 974 edit diffs and 111 retry-error provenance entries. Content lookup verified 118 user texts, 288 assistant texts, 2,086 thinking traces, 6,774 call name/argument pairs, 7,065 result/system texts, 30 summaries and 2,336 signature blobs with zero misses.
 
-`Transcript alignment checked the same content against the mirror, Pi loaded all 271 sessions (21 parents + 250 children) with zero JSON/pairing/anchor errors, the parent write test appended and reloaded successfully, and Pi's `listAll` discovery returned all 271 with the right ids, titles, cwds, message counts and parent links. The 271 installed files total 109,931,763 bytes (68,440,043 parent + 41,491,720 child). The largest parent is 26.7 MB and the largest child is 23.0 MB because full task logs are preserved. The Windows run (8 conversations, 274 child sessions, 15.6 MB) remains the earlier validation record.
+`Transcript alignment and the edit-diff content check passed, Pi loaded all 271 sessions (21 parents + 250 children) with zero JSON/pairing/anchor errors, the parent write test appended and reloaded successfully, and Pi's `listAll` discovery returned all 271 with the right ids, titles, cwds, message counts and parent links. The stored edit diff was also passed through Pi's own `renderDiff` (54 rendered lines for the first sample), confirming that the edit contents are displayable and not merely present in JSONL. The 271 installed files total 116,179,819 bytes (74,688,099 parent + 41,491,720 child), including 974 edit diffs. The largest parent is 31.0 MB and the largest child is 23.0 MB because full task logs and edit content are preserved. The Windows run (8 conversations, 274 child sessions, 15.6 MB) remains the earlier validation record.
 
 ## Known limits and open questions
 
@@ -260,7 +266,7 @@ Every drop below was checked against the live Linux store. None carries conversa
 | unchanged full tool outputs | 3,882 files / 56,989,106 bytes | Not inlined. Paths and sizes are in `toolResult.details.agy`. The bytes stay in the Antigravity store, exactly like reference-mode images. |
 | `transcript.jsonl` (non-full) | same records as full minus thinking | A strict subset of `transcript_full.jsonl` in this store. Nothing unique. |
 
-The following are deliberately **not** dropped: thinking text, thought signatures (including 50 recovered from the outbox), tool call arguments, tool result text, system notices, quota/error notices with detail/code, all 30 compaction summaries and 6 artifact references, all 250 task logs (largest 23 MB, no truncation here), all 4 images, and all error/retry diagnostics (111 `agy.transcriptError` entries).
+The following are deliberately not dropped: thinking text, thought signatures (including 50 recovered from the outbox), tool call arguments, tool result text, system notices, quota/error notices with detail/code, all 30 compaction summaries, all 974 edit diffs (agy `FileEdit` line lists plus call-argument fallback) and 6 artifact references, all 250 task logs (largest 23 MB, no truncation here), all 4 images, and all error/retry diagnostics (111 `agy.transcriptError` entries).
 
 ## How the format was established
 

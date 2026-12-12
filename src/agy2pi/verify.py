@@ -9,6 +9,8 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .edit_diff import edits_have_change
+from .map_tools import map_call
 from .model import Conversation
 
 NODE_SCRIPT = Path(__file__).with_name("pi_verify.mjs")
@@ -186,6 +188,20 @@ def source_inventory(conversation: Conversation) -> dict:
         if step.kind == "planner"
         and ((step.text or "").strip() or (step.thinking or "").strip() or step.calls)
     )
+    calls = {call.id: call for step in conversation.steps for call in step.calls if call.id}
+    edit_diffs = 0
+    for step in conversation.steps:
+        if step.kind != "tool_result":
+            continue
+        call = calls.get(step.result_call_id or "")
+        if call is None:
+            continue
+        mapped = map_call(call, True)
+        edits = mapped.arguments.get("edits")
+        if mapped.name == "edit" and edits_have_change(
+            step.file_edits, edits if isinstance(edits, list) else None
+        ):
+            edit_diffs += 1
     return {
         "steps": len(conversation.steps),
         "user_steps": sum(1 for s in conversation.steps if s.kind == "user"),
@@ -197,6 +213,7 @@ def source_inventory(conversation: Conversation) -> dict:
         "planner_steps": sum(1 for s in conversation.steps if s.kind == "planner"),
         "planner_steps_with_content": convertible_assistants,
         "tool_result_steps": sum(1 for s in conversation.steps if s.kind == "tool_result"),
+        "edit_diffs": edit_diffs,
         "tool_output_files": sum(1 for s in conversation.steps if s.output_path),
         "tool_output_bytes": sum(s.output_bytes or 0 for s in conversation.steps if s.output_path),
         "system_steps": sum(1 for s in conversation.steps if s.kind == "system"),
@@ -236,6 +253,7 @@ def session_inventory(session_path: Path) -> dict:
         "thinking_chars": 0,
         "text_blocks": 0,
         "tool_results": 0,
+        "edit_diffs": 0,
         "custom_messages": 0,
         "notices": 0,
         "transcript_errors": 0,
@@ -308,7 +326,10 @@ def session_inventory(session_path: Path) -> dict:
                 counts["tool_results"] += 1
                 if message.get("toolCallId") not in call_ids:
                     counts["unpaired_results"] += 1
-                details = (message.get("details") or {}).get("agy") or {}
+                all_details = message.get("details") or {}
+                if isinstance(all_details.get("diff"), str) and all_details["diff"].strip():
+                    counts["edit_diffs"] += 1
+                details = all_details.get("agy") or {}
                 output_path = details.get("outputPath")
                 if output_path:
                     counts["tool_output_refs"] += 1
@@ -350,6 +371,7 @@ def audit(
         "thinking_blocks": source["thinking_blocks"],
         "thinking_chars": source["thinking_chars"],
         "tool_results": source["tool_result_steps"],
+        "edit_diffs": source["edit_diffs"],
         "tool_output_refs": source["tool_output_files"],
         "tool_output_bytes": source["tool_output_bytes"],
         "custom_messages": source["system_steps_with_content"],
@@ -381,6 +403,8 @@ def audit(
         )
     if writer_counts is not None and writer_counts.get("thinking_blocks") != source["thinking_blocks"]:
         problems.append("writer thinking block count disagrees with source")
+    if writer_counts is not None and writer_counts.get("edit_diffs", 0) != source["edit_diffs"]:
+        problems.append("writer edit diff count disagrees with source")
     if session["images_referenced"] > source["images"]:
         problems.append(
             f"more referenced images ({session['images_referenced']}) than the source carries ({source['images']})"

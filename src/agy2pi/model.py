@@ -66,6 +66,7 @@ class Step:
     result_call_name: str | None = None
     output_path: str | None = None
     output_bytes: int | None = None
+    file_edits: list[dict] = field(default_factory=list)
     is_error: bool = False
     images: list[ImageRef] = field(default_factory=list)
     model: str | None = None

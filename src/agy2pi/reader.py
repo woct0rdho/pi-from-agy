@@ -303,6 +303,48 @@ def _decode_notice(payload: bytes) -> tuple[str | None, str | None, int | None]:
     return text, full or error, protobuf.first_int(detail, 7)
 
 
+def _decode_file_edits(payload: bytes) -> list[dict]:
+    """Decode the FileEdit diff agy records inside a generic-tool result.
+
+    Newer results carry `f140.f2.f6`, a typed `exa.cortex.core.tools.FileEdit`:
+    f2.f2 is the path and f2.f3.f3 is a line list where type 1 = added line,
+    2 = removed line, 3 = unchanged context. The line list is written in file
+    order with added lines inserted, so it reconstructs both sides exactly.
+    """
+    fields = protobuf.safe_parse(payload)
+    outer = protobuf.safe_parse(protobuf.first_bytes(fields, 2) or b"")
+    edits: list[dict] = []
+    for raw in protobuf.all_bytes(outer, 6):
+        envelope = protobuf.safe_parse(raw)
+        kind = protobuf.text_or_none(envelope, 1)
+        if kind != "type.googleapis.com/exa.cortex.core.tools.FileEdit":
+            continue
+        body = protobuf.safe_parse(protobuf.first_bytes(envelope, 2) or b"")
+        path = protobuf.text_or_none(body, 2)
+        edit = protobuf.safe_parse(protobuf.first_bytes(body, 3) or b"")
+        lines_message = protobuf.safe_parse(protobuf.first_bytes(edit, 3) or b"")
+        lines = []
+        for line_raw in protobuf.all_bytes(lines_message, 3):
+            line = protobuf.safe_parse(line_raw)
+            kind_number = protobuf.first_int(line, 2)
+            text = protobuf.text_or_none(line, 1) or ""
+            if kind_number in (1, 2, 3):
+                lines.append({"type": kind_number, "text": text})
+        if not lines:
+            continue
+        counts = protobuf.safe_parse(protobuf.first_bytes(body, 4) or b"")
+        edits.append(
+            {
+                "path": path,
+                "lineCount": protobuf.first_int(edit, 2),
+                "added": protobuf.first_int(counts, 1),
+                "removed": protobuf.first_int(counts, 2),
+                "lines": lines,
+            }
+        )
+    return edits
+
+
 def _usage_from(record: TranscriptRecord | None) -> Usage | None:
     if record is None:
         return None
@@ -385,6 +427,7 @@ def read_steps(
                 # the DB result in nested protobuf. Trusting it over the rendered text
                 # would put framing bytes into the migrated conversation.
                 step.text = record.content if record is not None and (record.content or "").strip() else result_text
+                step.file_edits = _decode_file_edits(protobuf.first_bytes(fields, 140) or b"")
                 output = output_files.get(idx)
                 if output is not None:
                     step.output_path = str(output)

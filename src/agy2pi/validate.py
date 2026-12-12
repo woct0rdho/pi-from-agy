@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .edit_diff import edits_have_change
 from .map_tools import map_call
 from .model import Conversation
 
@@ -289,3 +290,71 @@ def check_lineage(conversation: Conversation, session_path: Path) -> list[str]:
     if parent_header.get("id") != parent_id:
         return [f"{session_path.name}: parentSession id {parent_header.get('id')} != {parent_id}"]
     return []
+
+def check_edit_diffs(conversation: Conversation, session_path: Path) -> list[str]:
+    """Every migrated edit result must carry a Pi-renderable diff with its content."""
+    calls = {call.id: call for step in conversation.steps for call in step.calls if call.id}
+    details_by_call: dict[str, dict] = {}
+    try:
+        lines = session_path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        return [f"unreadable session for edit diffs: {exc}"]
+    for line in lines:
+        if not line.strip():
+            continue
+        entry = json.loads(line)
+        if entry.get("type") == "message" and entry.get("message", {}).get("role") == "toolResult":
+            details = entry["message"].get("details") or {}
+            details_by_call[entry["message"].get("toolCallId")] = details
+
+    problems: list[str] = []
+    checked = 0
+    for step in conversation.steps:
+        if step.kind != "tool_result":
+            continue
+        call = calls.get(step.result_call_id or "")
+        if call is None:
+            continue
+        mapped = map_call(call, True)
+        if mapped.name != "edit":
+            continue
+        edits = mapped.arguments.get("edits")
+        edit_list = edits if isinstance(edits, list) else None
+        if not edits_have_change(step.file_edits, edit_list):
+            continue
+        checked += 1
+        details = details_by_call.get(step.result_call_id or "") or {}
+        diff = details.get("diff")
+        if not isinstance(diff, str) or not diff.strip():
+            problems.append(f"edit step {step.idx}: no Pi diff in tool result")
+            continue
+        if not details.get("patch"):
+            problems.append(f"edit step {step.idx}: no unified patch")
+        source = ((details.get("agy") or {}).get("editDiffSource"))
+        if source == "fileEdit":
+            changed_lines = [
+                line.get("text") or ""
+                for entry in step.file_edits
+                for line in entry.get("lines") or []
+                if line.get("type") in (1, 2) and (line.get("text") or "").strip()
+            ]
+            if any(line not in diff for line in changed_lines):
+                problems.append(f"edit step {step.idx}: a changed line is missing from the Pi diff")
+        else:
+            for edit in edits or []:
+                for key in ("oldText", "newText"):
+                    value = edit.get(key)
+                    if not isinstance(value, str):
+                        continue
+                    for changed_line in value.splitlines():
+                        if changed_line.strip() and changed_line not in diff:
+                            problems.append(
+                                f"edit step {step.idx}: {key} content is missing from the Pi diff"
+                            )
+                            break
+                    else:
+                        continue
+                    break
+    if checked == 0 and any(step.file_edits for step in conversation.steps):
+        problems.append("no edit diffs checked despite recorded FileEdit data")
+    return problems
