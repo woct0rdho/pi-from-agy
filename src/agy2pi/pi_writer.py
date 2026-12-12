@@ -251,6 +251,18 @@ class PiSessionWriter:
             self.step_tags.append(node.step.idx if node.step is not None else None)
         return out
 
+    def _tool_result_name(self, step: Step) -> str:
+        """A tool result must use the same (mapped) name as its tool call.
+
+        Pi's Google adapter sends `functionResponse.name = toolName`. Google rejects the
+        whole request when that name has no matching `functionCall` (for example a
+        result named `run_command` next to a call renamed to `bash`).
+        """
+        call = self._call_by_id.get(step.result_call_id or "")
+        if call is not None:
+            return map_call(call, self.rename_tools, self.shell_tool).name
+        return step.result_call_name or "unknown_tool"
+
     def _edit_details(self, step: Step) -> dict[str, Any] | None:
         """Build Pi edit details from agy's FileEdit line list or the call arguments."""
         call = self._call_by_id.get(step.result_call_id or "")
@@ -338,7 +350,7 @@ class PiSessionWriter:
                     "message": {
                         "role": "toolResult",
                         "toolCallId": step.result_call_id or f"agy_result_{step.idx}",
-                        "toolName": step.result_call_name or "unknown_tool",
+                        "toolName": self._tool_result_name(step),
                         "content": blocks,
                         "isError": bool(step.is_error),
                         **({"details": details} if details else {}),

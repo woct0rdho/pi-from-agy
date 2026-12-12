@@ -294,7 +294,6 @@ def cmd_audit(args) -> int:
     if not path.exists():
         print(f"error: no converted session at {path}", file=sys.stderr)
         return 2
-    existing = verify.session_inventory(path)
     result = verify.audit(conversation, path, None)
     transcript_problems = validate.check_transcript_alignment(
         conversation, path, getattr(conversation, "_transcript", {})

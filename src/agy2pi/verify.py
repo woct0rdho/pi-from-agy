@@ -263,9 +263,11 @@ def session_inventory(session_path: Path) -> dict:
         "tool_output_refs": 0,
         "missing_tool_output_files": 0,
         "unpaired_results": 0,
+        "mismatched_result_names": 0,
         "labels": 0,
     }
     call_ids: set[str] = set()
+    call_names: dict[str, str] = {}
     for raw in session_path.read_text(encoding="utf-8").splitlines():
         if not raw.strip():
             continue
@@ -301,6 +303,7 @@ def session_inventory(session_path: Path) -> dict:
                     elif block.get("type") == "toolCall":
                         counts["tool_calls"] += 1
                         call_ids.add(block.get("id"))
+                        call_names[block.get("id")] = block.get("name")
                         signature = block.get("thoughtSignature")
                         if signature:
                             counts["tool_calls_with_signature"] += 1
@@ -309,6 +312,8 @@ def session_inventory(session_path: Path) -> dict:
                 counts["tool_results"] += 1
                 if message.get("toolCallId") not in call_ids:
                     counts["unpaired_results"] += 1
+                elif call_names.get(message.get("toolCallId")) != message.get("toolName"):
+                    counts["mismatched_result_names"] += 1
                 details = message.get("details") or {}
                 if isinstance(details.get("diff"), str) and details["diff"].strip():
                     counts["edit_diffs"] += 1
@@ -367,6 +372,10 @@ def audit(
             problems.append(f"{key}: source={value} session={actual}")
     if session["unpaired_results"]:
         problems.append(f"unpaired tool results: {session['unpaired_results']}")
+    if session["mismatched_result_names"]:
+        problems.append(
+            f"tool results whose name does not match their call: {session['mismatched_result_names']}"
+        )
     if session["missing_tool_output_files"]:
         problems.append(
             f"referenced tool output files missing on disk: {session['missing_tool_output_files']}"

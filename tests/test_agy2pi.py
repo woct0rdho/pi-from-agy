@@ -479,6 +479,7 @@ def test_edit_result_gets_a_pi_renderable_diff(tmp_path):
     result = next(
         entry for entry in _read_entries(written.path) if entry.get("type") == "message" and entry["message"]["role"] == "toolResult"
     )
+    assert result["message"]["toolName"] == "edit"
     details = result["message"]["details"]
     assert set(details) == {"diff", "patch", "firstChangedLine"}
     assert "-   4 old" in details["diff"]
