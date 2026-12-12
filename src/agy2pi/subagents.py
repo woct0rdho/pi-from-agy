@@ -6,7 +6,6 @@ The task number matches the step index that launched it, which is how the brief 
 recovered without inventing anything.
 """
 
-import hashlib
 import json
 import os
 from dataclasses import dataclass
@@ -18,7 +17,6 @@ from .pi_writer import (
     PROVIDER,
     conversation_stamp,
     epoch_ms,
-    read_sidecar,
     serialize_entries,
     split_model,
 )
@@ -129,23 +127,16 @@ def child_session_path(parent_path: Path, task_number: int) -> Path:
     return parent_path.with_name(f"{parent_path.stem}_subagent-task-{task_number}.jsonl")
 
 
-def reconcile_child(path: Path, data: bytes, recorded: dict | None) -> str | None:
-    """Write a child session unless Pi has continued it. Returns the state, or None on conflict."""
+def reconcile_child(path: Path, data: bytes) -> str | None:
+    """Create a child session if it is missing. Returns the state, or None if it changed."""
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".jsonl.tmp")
         tmp.write_bytes(data)
         os.replace(tmp, path)
         return "created"
-    existing = path.read_bytes()
-    if existing == data:
+    if path.read_bytes() == data:
         return "unchanged"
-    if recorded and recorded.get("sha256") == hashlib.sha256(existing).hexdigest():
-        # The file is still exactly what we wrote, so it is safe to regenerate.
-        tmp = path.with_suffix(".jsonl.tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
-        return "updated"
     return None
 
 
@@ -158,7 +149,6 @@ def write_subagent_sessions(
     """Write one child session per task log. Returns task number -> path, plus problems."""
     written: dict[int, Path] = {}
     problems: list[str] = []
-    recorded = (read_sidecar(parent_path) or {}).get("children") or {}
     runtime_model = next((step.model for step in conversation.steps if step.model), None)
     model_id, level = split_model(runtime_model)
     for task in tasks:
@@ -176,21 +166,6 @@ def write_subagent_sessions(
         entries = [
             header,
             {"type": "session_info", "name": name, "timestamp": start},
-            {
-                "type": "custom",
-                "customType": "agy.subagent",
-                "data": {
-                    "conversationId": conversation.id,
-                    "taskId": f"{conversation.id}/task-{task.task_number}",
-                    "logPath": str(task.log_path),
-                    "logBytes": task.log_bytes,
-                    "logChars": len(task.log_text),
-                    "truncated": task.truncated,
-                    "briefSource": task.brief_source,
-                    "result": task.result_text,
-                },
-                "timestamp": start,
-            },
         ]
         if model_id:
             entries.append(
@@ -231,10 +206,15 @@ def write_subagent_sessions(
         )
 
         parent: str | None = None
-        for index, entry in enumerate(entries):
+        index = 0
+        for entry in entries:
             if entry["type"] == "session":
                 continue
-            entry_id = f"{index:08x}"
+            if entry["type"] == "session_info":
+                entry_id = "ffff0001"
+            else:
+                index += 1
+                entry_id = f"{index:08x}"
             entry["id"] = entry_id
             entry["parentId"] = parent
             parent = entry_id
@@ -242,14 +222,14 @@ def write_subagent_sessions(
             {k: e[k] for k in ("type", "id", "parentId", *e.keys()) if k in e} for e in entries[1:]
         ]
         data = serialize_entries(ordered)
-        state = reconcile_child(path, data, recorded.get(str(task.task_number)))
+        state = reconcile_child(path, data)
         if state is None:
             problems.append(
                 f"subagent task-{task.task_number}: the child session was changed in Pi, so it was left untouched"
             )
             written[task.task_number] = path
             continue
-        if state in ("unchanged",):
+        if state == "unchanged":
             counters.drop("subagent child session unchanged")
             written[task.task_number] = path
             continue

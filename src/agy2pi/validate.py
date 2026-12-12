@@ -257,14 +257,6 @@ def check_subagent_children(written: list[Path], tasks=None) -> list[str]:
         )
         if assistant_text != task.log_text:
             problems.append(f"{path.name}: task log text differs from task-{task.task_number}.log")
-        provenance = next(
-            (entry for entry in entries if entry.get("type") == "custom" and entry.get("customType") == "agy.subagent"),
-            None,
-        )
-        if provenance is None:
-            problems.append(f"{path.name}: missing agy.subagent provenance entry")
-        elif provenance.get("data", {}).get("logBytes") != task.log_bytes:
-            problems.append(f"{path.name}: provenance logBytes differs from task log size")
     return problems
 
 
@@ -334,8 +326,7 @@ def check_edit_diffs(conversation: Conversation, session_path: Path, min_step: i
             continue
         if not details.get("patch"):
             problems.append(f"edit step {step.idx}: no unified patch")
-        source = ((details.get("agy") or {}).get("editDiffSource"))
-        if source == "fileEdit":
+        if step.file_edits and edits_have_change(step.file_edits, edit_list):
             changed_lines = [
                 line.get("text") or ""
                 for entry in step.file_edits

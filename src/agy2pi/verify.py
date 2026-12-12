@@ -10,8 +10,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .edit_diff import edits_have_change
+from .images import resolve_image
 from .map_tools import map_call
 from .model import Conversation
+from .pi_writer import DEFAULT_MAX_IMAGE_BYTES
 
 NODE_SCRIPT = Path(__file__).with_name("pi_verify.mjs")
 PI_PACKAGE = "@earendil-works/pi-coding-agent"
@@ -255,20 +257,13 @@ def session_inventory(session_path: Path) -> dict:
         "tool_results": 0,
         "edit_diffs": 0,
         "custom_messages": 0,
-        "notices": 0,
-        "transcript_errors": 0,
         "compactions": 0,
         "summary_chars": 0,
-        "checkpoint_artifacts": 0,
-        "checkpoint_artifact_bytes": 0,
-        "missing_checkpoint_artifacts": 0,
         "images": 0,
-        "images_referenced": 0,
         "tool_output_refs": 0,
-        "tool_output_bytes": 0,
         "missing_tool_output_files": 0,
-        "missing_image_files": 0,
         "unpaired_results": 0,
+        "labels": 0,
     }
     call_ids: set[str] = set()
     for raw in session_path.read_text(encoding="utf-8").splitlines():
@@ -280,25 +275,13 @@ def session_inventory(session_path: Path) -> dict:
         if etype == "compaction":
             counts["compactions"] += 1
             counts["summary_chars"] += len(entry.get("summary") or "")
-            artifacts = ((entry.get("details") or {}).get("agy") or {}).get("artifacts") or []
-            counts["checkpoint_artifacts"] += len(artifacts)
-            for artifact in artifacts:
-                counts["checkpoint_artifact_bytes"] += int(artifact.get("bytes") or 0)
-                candidate = Path(str(artifact.get("path") or ""))
-                if not candidate.is_file() or candidate.stat().st_size != int(artifact.get("bytes") or -1):
-                    counts["missing_checkpoint_artifacts"] += 1
         elif etype == "custom_message":
             counts["custom_messages"] += 1
-        elif etype == "custom" and entry.get("customType") == "agy.image":
-            images = (entry.get("data") or {}).get("images") or []
-            counts["images_referenced"] += len(images)
-            counts["missing_image_files"] += sum(
-                1 for item in images if not Path(str(item.get("path") or "")).is_file()
-            )
-        elif etype == "custom" and entry.get("customType") == "agy.notice":
-            counts["notices"] += 1
-        elif etype == "custom" and entry.get("customType") == "agy.transcriptError":
-            counts["transcript_errors"] += 1
+            content = entry.get("content")
+            if isinstance(content, list):
+                counts["images"] += sum(1 for block in content if block.get("type") == "image")
+        elif etype == "label":
+            counts["labels"] += 1
         elif etype == "message":
             message = entry.get("message") or {}
             role = message.get("role")
@@ -326,16 +309,13 @@ def session_inventory(session_path: Path) -> dict:
                 counts["tool_results"] += 1
                 if message.get("toolCallId") not in call_ids:
                     counts["unpaired_results"] += 1
-                all_details = message.get("details") or {}
-                if isinstance(all_details.get("diff"), str) and all_details["diff"].strip():
+                details = message.get("details") or {}
+                if isinstance(details.get("diff"), str) and details["diff"].strip():
                     counts["edit_diffs"] += 1
-                details = all_details.get("agy") or {}
-                output_path = details.get("outputPath")
+                output_path = details.get("fullOutputPath")
                 if output_path:
                     counts["tool_output_refs"] += 1
-                    counts["tool_output_bytes"] += int(details.get("outputBytes") or 0)
-                    candidate = Path(str(output_path))
-                    if not candidate.is_file() or candidate.stat().st_size != int(details.get("outputBytes") or -1):
+                    if not Path(str(output_path)).is_file():
                         counts["missing_tool_output_files"] += 1
                 for block in message.get("content") or []:
                     if block.get("type") == "image":
@@ -354,11 +334,14 @@ def audit(
     source = source_inventory(conversation)
     session = session_inventory(session_path)
     skipped_images = skipped_images or []
-    skipped_by_path = {item.get("path") for item in skipped_images}
     if expect_images is None:
-        expect_images = source["images"] - len(
-            [img for step in conversation.steps for img in step.images if img.path in skipped_by_path]
-        )
+        expect_images = 0
+        for step in conversation.steps:
+            for image in step.images:
+                decision = resolve_image(
+                    image.path, image.mime_type, "inline", DEFAULT_MAX_IMAGE_BYTES
+                )
+                expect_images += len(decision.inline_blocks)
     source["images_skipped"] = len(skipped_images)
     source["images_convertible"] = expect_images
 
@@ -373,14 +356,9 @@ def audit(
         "tool_results": source["tool_result_steps"],
         "edit_diffs": source["edit_diffs"],
         "tool_output_refs": source["tool_output_files"],
-        "tool_output_bytes": source["tool_output_bytes"],
         "custom_messages": source["system_steps_with_content"],
-        "notices": source["notice_steps"],
-        "transcript_errors": source["transcript_errors"],
         "compactions": source["summaries"],
         "summary_chars": source["summary_chars"],
-        "checkpoint_artifacts": source["checkpoint_artifacts"],
-        "checkpoint_artifact_bytes": source["checkpoint_artifact_bytes"],
         "images": expect_images,
     }
     for key, value in expected.items():
@@ -389,26 +367,14 @@ def audit(
             problems.append(f"{key}: source={value} session={actual}")
     if session["unpaired_results"]:
         problems.append(f"unpaired tool results: {session['unpaired_results']}")
-    if session["missing_image_files"]:
-        problems.append(
-            f"referenced image files missing on disk: {session['missing_image_files']}"
-        )
     if session["missing_tool_output_files"]:
         problems.append(
-            f"referenced tool output files missing or changed on disk: {session['missing_tool_output_files']}"
-        )
-    if session["missing_checkpoint_artifacts"]:
-        problems.append(
-            f"checkpoint artifacts missing or changed on disk: {session['missing_checkpoint_artifacts']}"
+            f"referenced tool output files missing on disk: {session['missing_tool_output_files']}"
         )
     if writer_counts is not None and writer_counts.get("thinking_blocks") != source["thinking_blocks"]:
         problems.append("writer thinking block count disagrees with source")
     if writer_counts is not None and writer_counts.get("edit_diffs", 0) != source["edit_diffs"]:
         problems.append("writer edit diff count disagrees with source")
-    if session["images_referenced"] > source["images"]:
-        problems.append(
-            f"more referenced images ({session['images_referenced']}) than the source carries ({source['images']})"
-        )
     return Audit(ok=not problems, problems=problems, source=source, session=session)
 
 

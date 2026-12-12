@@ -464,12 +464,9 @@ def read_steps(
                     step.summary_source = "db"
                 elif record is not None and record.content:
                     match = SUMMARY_PATTERN.search(record.content)
-                    step.wrapper = record.content
                     if match:
                         step.summary = match.group(1).strip()
                         step.summary_source = "transcript"
-                if record is not None and record.content and step.wrapper is None:
-                    step.wrapper = record.content
                 step.artifacts = _checkpoint_artifacts(inner)
                 if step.usage is not None:
                     step.tokens_before = step.usage.input + step.usage.cache_read

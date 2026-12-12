@@ -9,7 +9,7 @@ from pathlib import Path
 from . import acp, store, validate, verify
 from .conversation import list_conversations, load_conversation
 from .model import Conversation
-from .pi_writer import SessionWriteConflict, record_children, session_file_path, write_session
+from .pi_writer import SessionWriteConflict, session_file_path, write_session
 from .subagents import collect_tasks, subagent_manifest, write_subagent_sessions
 
 
@@ -178,7 +178,6 @@ def cmd_convert(args) -> int:
                 written.path,
                 counters,
             )
-            record_children(written.path, subagent_files)
 
         if written.state == "unchanged":
             # The parent is untouched, but child sessions are still reconciled so a missing
@@ -245,12 +244,9 @@ def cmd_convert(args) -> int:
             "subagentProblems": subagent_problems,
         }
         if written.skipped_images:
-            sidecar = written.path.with_suffix(".skipped-images.json")
-            sidecar.write_text(
-                json.dumps(written.skipped_images, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
+            entry["skippedImages"]["reasons"] = sorted(
+                {item.get("reason") for item in written.skipped_images if item.get("reason")}
             )
-            entry["skippedImages"]["sidecar"] = str(sidecar)
         if args.acp_check:
             replay = acp.replay(conversation_id, conversation.cwd)
             entry["acp"] = {
@@ -299,9 +295,7 @@ def cmd_audit(args) -> int:
         print(f"error: no converted session at {path}", file=sys.stderr)
         return 2
     existing = verify.session_inventory(path)
-    source_images = verify.source_inventory(conversation)["images"]
-    expect_inline = max(0, source_images - existing["images_referenced"])
-    result = verify.audit(conversation, path, None, expect_images=expect_inline)
+    result = verify.audit(conversation, path, None)
     transcript_problems = validate.check_transcript_alignment(
         conversation, path, getattr(conversation, "_transcript", {})
     )
@@ -506,7 +500,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pi shell builtin for renamed run_command calls (default: platform)",
     )
     convert.add_argument("--max-image-bytes", type=int, default=4 * 1024 * 1024)
-    convert.add_argument("--images", choices=("reference", "inline", "skip"), default="reference", help="how to carry step media")
+    convert.add_argument("--images", choices=("inline", "skip"), default="inline", help="how to carry step media")
     convert.add_argument("--acp-check", action="store_true", help="also cross-check against `agy acp`")
     convert.add_argument("--pi-module", help="path to pi-coding-agent dist/core")
     convert.add_argument("--write-test", action="store_true", help="also append+reopen on a copy")
@@ -543,7 +537,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pi shell builtin for renamed run_command calls (default: platform)",
     )
     validator.add_argument("--max-image-bytes", type=int, default=4 * 1024 * 1024)
-    validator.add_argument("--images", choices=("reference", "inline", "skip"), default="reference")
+    validator.add_argument("--images", choices=("inline", "skip"), default="inline")
     validator.add_argument("--acp-check", action="store_true")
     validator.add_argument("--pi-module")
     validator.add_argument("--child-limit", type=int, default=3, help="child sessions to load-test")

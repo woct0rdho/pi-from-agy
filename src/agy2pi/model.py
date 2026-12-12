@@ -73,7 +73,6 @@ class Step:
     usage: Usage | None = None
     summary: str | None = None
     summary_source: str | None = None
-    wrapper: str | None = None
     tokens_before: int | None = None
     tokens_before_source: str | None = None
     notice_detail: str | None = None
