@@ -64,6 +64,8 @@ class Step:
     calls: list[Call] = field(default_factory=list)
     result_call_id: str | None = None
     result_call_name: str | None = None
+    output_path: str | None = None
+    output_bytes: int | None = None
     is_error: bool = False
     images: list[ImageRef] = field(default_factory=list)
     model: str | None = None
@@ -73,8 +75,12 @@ class Step:
     wrapper: str | None = None
     tokens_before: int | None = None
     tokens_before_source: str | None = None
+    notice_detail: str | None = None
+    notice_code: int | None = None
+    artifacts: list[dict] = field(default_factory=list)
     message_id: str | None = None
     error_message: str | None = None
+    transcript_errors: list[str] = field(default_factory=list)
     raw_type: int | None = None
 
 
@@ -87,6 +93,7 @@ class Conversation:
     created_at: str | None
     updated_at: str | None
     steps: list[Step]
+    provenance: dict = field(default_factory=dict)
 
     def steps_of(self, kind: str) -> list[Step]:
         return [step for step in self.steps if step.kind == kind]

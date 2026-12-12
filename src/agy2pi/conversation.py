@@ -5,9 +5,12 @@ from pathlib import Path
 from . import store
 from .model import Conversation
 from .reader import (
+    apply_message_calls,
     conversation_first_timestamp,
     link_tool_results,
+    load_message_calls,
     load_transcript,
+    read_lineage,
     read_steps,
 )
 
@@ -35,12 +38,44 @@ def load_conversation(
     transcript = load_transcript(full_transcript)
     steps, read_stats = read_steps(snapshot, transcript, conversation_id, root)
     steps, link_stats = link_tool_results(steps, transcript)
+    message_calls = load_message_calls(root, conversation_id)
+    message_stats = apply_message_calls(steps, message_calls)
 
     cwd, cwd_original = (summary.cwd if summary else (str(Path.home()), None))
     cwd_exists = Path(cwd).is_dir()
     if not cwd_exists:
         cwd_original = cwd_original or cwd
         cwd = str(Path.home())
+
+    provenance: dict = {
+        "parentConversationId": summary.parent_conversation_id if summary else None,
+        "nestingDepth": summary.nesting_depth if summary else 0,
+        "agentName": summary.agent_name if summary else "",
+        "projectId": summary.project_id if summary else "",
+        "appDataDir": summary.app_data_dir if summary else "",
+        "status": summary.status if summary else "",
+        "source": summary.source if summary else "",
+        "preview": summary.preview if summary else "",
+        "killed": summary.killed if summary else False,
+        "lastUserInputStepIndex": summary.last_user_input_step_index if summary else -1,
+        "lastUserInputTime": summary.last_user_input_time if summary else None,
+    }
+    provenance.update(read_lineage(snapshot))
+    children = [
+        {
+            "conversationId": item.conversation_id,
+            "title": item.title,
+            "stepCount": item.step_count,
+            "nestingDepth": item.nesting_depth,
+            "agentName": item.agent_name,
+            "lastModified": item.last_modified,
+        }
+        for item in sorted(summaries.values(), key=lambda value: value.conversation_id)
+        if item.parent_conversation_id == conversation_id
+    ]
+    if children:
+        provenance["childConversations"] = children
+    provenance = {key: value for key, value in provenance.items() if value not in (None, "", False, -1)}
 
     conversation = Conversation(
         id=conversation_id,
@@ -51,10 +86,12 @@ def load_conversation(
         or (summary.last_modified if summary else None),
         updated_at=summary.last_modified if summary else None,
         steps=steps,
+        provenance=provenance,
     )
     stats = {
         "read": read_stats,
         "link": link_stats,
+        "messages": message_stats,
         "transcript_records": len(transcript),
         "cwd_fallback": not cwd_exists,
         "summary_found": summary is not None,
@@ -63,6 +100,8 @@ def load_conversation(
     if own_workdir:
         # The snapshot lives in a temp dir. Keep it until the process ends.
         conversation._tempdir = tmp  # type: ignore[attr-defined]
+    # Keep the transcript for independent content validation (not part of the IR).
+    conversation._transcript = transcript  # type: ignore[attr-defined]
     return conversation, stats
 
 

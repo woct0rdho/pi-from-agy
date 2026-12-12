@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -11,14 +12,54 @@ from .model import Conversation
 from .pi_writer import session_file_path, write_session
 from .subagents import collect_tasks, subagent_manifest, write_subagent_sessions
 
-DEFAULT_OUT = Path.home() / ".pi" / "agent" / "sessions"
+
+def default_sessions_dir() -> Path:
+    """Pi's sessions directory, honoring PI_CODING_AGENT_DIR like Pi itself."""
+    agent_dir = os.environ.get("PI_CODING_AGENT_DIR")
+    if agent_dir:
+        return Path(agent_dir).expanduser() / "sessions"
+    return Path.home() / ".pi" / "agent" / "sessions"
+
+
+DEFAULT_OUT = default_sessions_dir()
+
+
+def _parent_map(root: Path) -> dict[str, str | None]:
+    return {cid: summary.parent_conversation_id for cid, summary in store.read_summaries(root).items()}
+
+
+def _order_targets(targets: list[str], parents: dict[str, str | None]) -> list[str]:
+    """Convert parents before nested conversations so `parentSession` can be set."""
+    target_set = set(targets)
+    ordered: list[str] = []
+    done: set[str] = set()
+    pending = list(targets)
+    while pending:
+        progressed = False
+        rest: list[str] = []
+        for conversation_id in pending:
+            parent = parents.get(conversation_id)
+            if parent and parent in target_set and parent not in done:
+                rest.append(conversation_id)
+            else:
+                ordered.append(conversation_id)
+                done.add(conversation_id)
+                progressed = True
+        if not progressed:
+            ordered.extend(rest)
+            break
+        pending = rest
+    return ordered
 
 
 def _print(payload, as_json: bool) -> None:
-    if as_json:
+    if as_json or not isinstance(payload, list):
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return
-    if isinstance(payload, list):
+    if payload and all(
+        isinstance(row, dict) and {"conversation_id", "title", "steps", "cwd"} <= row.keys()
+        for row in payload
+    ):
         for row in payload:
             print(
                 f"{row['conversation_id'][:8]}  steps={row['steps']:<6} "
@@ -39,6 +80,7 @@ def cmd_list(args) -> int:
 
 def _load(conversation_id: str, args) -> Conversation:
     conversation, stats = load_conversation(conversation_id, args.store)
+    conversation._load_stats = stats  # type: ignore[attr-defined]
     if args.json:
         print(json.dumps({"load": stats}, ensure_ascii=False), file=sys.stderr)
     return conversation
@@ -46,6 +88,7 @@ def _load(conversation_id: str, args) -> Conversation:
 
 def cmd_convert(args) -> int:
     out_dir = Path(args.out).expanduser()
+    root = store.store_root(str(args.store) if args.store else None)
     targets = (
         [row["conversation_id"] for row in list_conversations(args.store)]
         if args.all
@@ -54,9 +97,11 @@ def cmd_convert(args) -> int:
     if not targets or targets == [None]:
         print("error: pass a conversation id or --all", file=sys.stderr)
         return 2
+    targets = _order_targets(targets, _parent_map(root))
 
     results = []
     failures = 0
+    path_by_id: dict[str, Path] = {}
     for conversation_id in targets:
         try:
             conversation = _load(conversation_id, args)
@@ -88,6 +133,16 @@ def cmd_convert(args) -> int:
             continue
 
         try:
+            parent_id = conversation.provenance.get("parentConversationId")
+            parent_path = path_by_id.get(parent_id) if parent_id else None
+            if parent_id and parent_path is None and parent_id not in targets:
+                try:
+                    parent_conversation, _ = load_conversation(parent_id, args.store)
+                    candidate = session_file_path(out_dir, parent_conversation)
+                    if candidate.exists():
+                        parent_path = candidate
+                except (FileNotFoundError, RuntimeError):
+                    parent_path = None
             written = write_session(
                 conversation,
                 out_dir,
@@ -95,11 +150,19 @@ def cmd_convert(args) -> int:
                 max_image_bytes=args.max_image_bytes,
                 image_mode=args.images,
                 overwrite=args.overwrite,
+                shell_tool=None if args.shell_tool == "auto" else args.shell_tool,
+                parent_session=str(parent_path) if parent_path else None,
             )
         except FileExistsError as exc:
             results.append({"conversation_id": conversation_id, "ok": False, "error": str(exc)})
             failures += 1
             continue
+        path_by_id[conversation_id] = written.path
+        lineage_problems = (
+            validate.check_lineage(conversation, written.path)
+            if conversation.provenance.get("parentConversationId") in path_by_id
+            else []
+        )
 
         counters = written.counters
         subagent_files: list[Path] = []
@@ -118,6 +181,9 @@ def cmd_convert(args) -> int:
             skipped_images=written.skipped_images,
             expect_images=written.written.get("images", 0),
         )
+        transcript_problems = validate.check_transcript_alignment(
+            conversation, written.path, getattr(conversation, "_transcript", {})
+        )
         load = verify.pi_load(written.path, args.pi_module, write_test=args.write_test)
         pi_problems = verify.compare_with_pi(audit_result, load.report) if load.ok else []
         if not load.ok:
@@ -126,9 +192,10 @@ def cmd_convert(args) -> int:
         entry = {
             "conversation_id": conversation_id,
             "title": conversation.title,
-            "ok": audit_result.ok and not pi_problems,
+            "ok": audit_result.ok and not pi_problems and not transcript_problems and not lineage_problems,
             "session": str(written.path),
             "steps": len(conversation.steps),
+            "source": getattr(conversation, "_load_stats", {}),
             "written": written.written,
             "counters": counters.as_dict(),
             "skippedImages": {
@@ -136,6 +203,8 @@ def cmd_convert(args) -> int:
                 "sample": written.skipped_images[:10],
             },
             "audit": audit_result.as_dict(),
+            "transcript": {"ok": not transcript_problems, "problems": transcript_problems},
+            "lineage": {"parentConversationId": conversation.provenance.get("parentConversationId"), "problems": lineage_problems},
             "pi": {
                 "ok": load.ok,
                 "problems": pi_problems,
@@ -201,11 +270,18 @@ def cmd_audit(args) -> int:
     source_images = verify.source_inventory(conversation)["images"]
     expect_inline = max(0, source_images - existing["images_referenced"])
     result = verify.audit(conversation, path, None, expect_images=expect_inline)
+    transcript_problems = validate.check_transcript_alignment(
+        conversation, path, getattr(conversation, "_transcript", {})
+    )
+    if transcript_problems:
+        result.problems.extend(transcript_problems)
+        result.ok = False
     load = verify.pi_load(path, args.pi_module)
     if load.ok:
         result.problems.extend(verify.compare_with_pi(result, load.report))
         result.ok = not result.problems
     payload = result.as_dict()
+    payload["transcript"] = {"ok": not transcript_problems, "problems": transcript_problems}
     payload["pi"] = {"ok": load.ok, "error": load.error, "report": load.report}
     _print(payload, True)
     return 0 if result.ok else 1
@@ -229,6 +305,7 @@ def cmd_validate(args) -> int:
     """Convert into a scratch directory and run every check against the result."""
     import tempfile
 
+    root = store.store_root(str(args.store) if args.store else None)
     targets = (
         [row["conversation_id"] for row in list_conversations(args.store)]
         if args.all
@@ -237,10 +314,12 @@ def cmd_validate(args) -> int:
     if not targets or targets == [None]:
         print("error: pass a conversation id or --all", file=sys.stderr)
         return 2
+    targets = _order_targets(targets, _parent_map(root))
 
     results = []
     failures = 0
     scratch = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix="agy2pi-validate-"))
+    path_by_id: dict[str, Path] = {}
     for conversation_id in targets:
         try:
             conversation = _load(conversation_id, args)
@@ -249,8 +328,13 @@ def cmd_validate(args) -> int:
             failures += 1
             continue
         if not conversation.steps:
-            results.append({"conversation_id": conversation_id, "ok": False, "error": "no steps recorded"})
-            failures += 1
+            results.append(
+                {
+                    "conversation_id": conversation_id,
+                    "ok": True,
+                    "skipped": "no steps recorded in the Antigravity store",
+                }
+            )
             continue
 
         written = write_session(
@@ -260,7 +344,14 @@ def cmd_validate(args) -> int:
             max_image_bytes=args.max_image_bytes,
             image_mode=args.images,
             overwrite=True,
+            shell_tool=None if args.shell_tool == "auto" else args.shell_tool,
+            parent_session=(
+                str(path_by_id[conversation.provenance["parentConversationId"]])
+                if conversation.provenance.get("parentConversationId") in path_by_id
+                else None
+            ),
         )
+        path_by_id[conversation_id] = written.path
         counters = written.counters
         task_paths = store.task_logs(store.store_root(str(args.store) if args.store else None), conversation_id)
         tasks = collect_tasks(conversation, task_paths, counters)
@@ -273,10 +364,23 @@ def cmd_validate(args) -> int:
             skipped_images=written.skipped_images,
             expect_images=written.written.get("images", 0),
         )
-        content = validate.check_content(conversation, written.path, rename_tools=args.tool_rename == "pi")
+        content = validate.check_content(
+            conversation,
+            written.path,
+            rename_tools=args.tool_rename == "pi",
+            shell_tool=None if args.shell_tool == "auto" else args.shell_tool,
+        )
+        transcript_problems = validate.check_transcript_alignment(
+            conversation, written.path, getattr(conversation, "_transcript", {})
+        )
         load = verify.pi_load(written.path, args.pi_module, write_test=True)
         pi_problems = verify.compare_with_pi(audit_result, load.report) if load.ok else [f"Pi load failed: {load.error}"]
-        child_problems = validate.check_subagent_children(children)
+        child_problems = validate.check_subagent_children(children, tasks)
+        lineage_problems = (
+            validate.check_lineage(conversation, written.path)
+            if conversation.provenance.get("parentConversationId") in path_by_id
+            else []
+        )
         child_loads = []
         for child in children[: args.child_limit]:
             child_load = verify.pi_load(child, args.pi_module)
@@ -292,9 +396,11 @@ def cmd_validate(args) -> int:
         ok = (
             audit_result.ok
             and content.ok
+            and not transcript_problems
             and load.ok
             and not pi_problems
             and not child_problems
+            and not lineage_problems
             and (acp_result is None or not acp_result["problems"])
         )
         if not ok:
@@ -306,12 +412,15 @@ def cmd_validate(args) -> int:
                 "ok": ok,
                 "session": str(written.path),
                 "bytes": written.path.stat().st_size,
+                "source": getattr(conversation, "_load_stats", {}),
                 "written": written.written,
                 "counters": counters.as_dict(),
                 "audit": {"ok": audit_result.ok, "problems": audit_result.problems, "source": audit_result.source, "session": audit_result.session},
                 "content": content.as_dict(),
+                "transcript": {"ok": not transcript_problems, "problems": transcript_problems},
                 "pi": {"ok": load.ok, "problems": pi_problems, "contextMessages": (load.report or {}).get("contextMessages"), "writeTest": (load.report or {}).get("writeTest"), "report": load.report},
                 "subagents": {"count": len(children), "problems": child_problems, "childLoads": child_loads},
+                "lineage": {"parentConversationId": conversation.provenance.get("parentConversationId"), "problems": lineage_problems},
                 "acp": acp_result,
             }
         )
@@ -350,6 +459,12 @@ def build_parser() -> argparse.ArgumentParser:
     convert.add_argument("--overwrite", action="store_true")
     convert.add_argument("--subagents", choices=("on", "off"), default="on")
     convert.add_argument("--tool-rename", choices=("pi", "none"), default="pi")
+    convert.add_argument(
+        "--shell-tool",
+        choices=("auto", "bash", "powershell"),
+        default="auto",
+        help="Pi shell builtin for renamed run_command calls (default: platform)",
+    )
     convert.add_argument("--max-image-bytes", type=int, default=4 * 1024 * 1024)
     convert.add_argument("--images", choices=("reference", "inline", "skip"), default="reference", help="how to carry step media")
     convert.add_argument("--acp-check", action="store_true", help="also cross-check against `agy acp`")
@@ -381,6 +496,12 @@ def build_parser() -> argparse.ArgumentParser:
     validator.add_argument("--all", action="store_true")
     validator.add_argument("--out", help="scratch directory (default: a temp dir)")
     validator.add_argument("--tool-rename", choices=("pi", "none"), default="pi")
+    validator.add_argument(
+        "--shell-tool",
+        choices=("auto", "bash", "powershell"),
+        default="auto",
+        help="Pi shell builtin for renamed run_command calls (default: platform)",
+    )
     validator.add_argument("--max-image-bytes", type=int, default=4 * 1024 * 1024)
     validator.add_argument("--images", choices=("reference", "inline", "skip"), default="reference")
     validator.add_argument("--acp-check", action="store_true")

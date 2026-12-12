@@ -8,14 +8,13 @@ they interrupted without guessing.
 import base64
 import json
 import os
-import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .images import IMAGE_MODES, reference_entry, resolve_image
-from .map_tools import map_call, split_model
+from .map_tools import DEFAULT_SHELL_TOOL, SHELL_TOOLS, map_call, split_model
 from .model import Call, Conversation, Counters, Step
 
 PROVIDER = "antigravity"
@@ -34,11 +33,18 @@ def iso_timestamp(raw: str | None, fallback: datetime | None = None) -> str:
         if parsed is not None:
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
-            return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + \
+            parsed = parsed.astimezone(timezone.utc)
+            return (
+                f"{parsed.year:04d}-{parsed.month:02d}-{parsed.day:02d}T"
+                f"{parsed.hour:02d}:{parsed.minute:02d}:{parsed.second:02d}."
                 f"{parsed.microsecond // 1000:03d}Z"
-    moment = fallback or datetime.now(timezone.utc)
-    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + \
+            )
+    moment = (fallback or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    return (
+        f"{moment.year:04d}-{moment.month:02d}-{moment.day:02d}T"
+        f"{moment.hour:02d}:{moment.minute:02d}:{moment.second:02d}."
         f"{moment.microsecond // 1000:03d}Z"
+    )
 
 
 def epoch_ms(iso: str) -> int:
@@ -86,14 +92,21 @@ class PiSessionWriter:
         max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
         image_mode: str = "reference",
         include_subagent_note: str | None = None,
+        shell_tool: str | None = None,
+        parent_session: str | None = None,
     ) -> None:
         if image_mode not in IMAGE_MODES:
             raise ValueError(f"image mode must be one of {IMAGE_MODES}")
+        shell_tool = shell_tool or DEFAULT_SHELL_TOOL
+        if shell_tool not in SHELL_TOOLS:
+            raise ValueError(f"shell tool must be one of {SHELL_TOOLS}")
         self.conversation = conversation
         self.rename_tools = rename_tools
+        self.shell_tool = shell_tool
         self.max_image_bytes = max_image_bytes
         self.image_mode = image_mode
         self.include_subagent_note = include_subagent_note
+        self.parent_session = parent_session
         self.counters = Counters()
         self.nodes: list[_Node] = []
         self.skipped_images: list[dict[str, Any]] = []
@@ -136,7 +149,7 @@ class PiSessionWriter:
         return inline
 
     def _tool_call_block(self, call: Call) -> dict[str, Any]:
-        mapped = map_call(call, self.rename_tools)
+        mapped = map_call(call, self.rename_tools, self.shell_tool)
         for note in mapped.notes:
             self.counters.note(f"tool map (step {call.id}): {note}")
         block: dict[str, Any] = {
@@ -155,8 +168,6 @@ class PiSessionWriter:
             self._count("renamed_calls")
         return block
 
-    # --- building --------------------------------------------------------
-
     def build(self) -> list[dict[str, Any]]:
         conversation = self.conversation
         created = iso_timestamp(conversation.created_at)
@@ -167,12 +178,8 @@ class PiSessionWriter:
             "timestamp": created,
             "cwd": conversation.cwd,
         }
-        if conversation.cwd_original and conversation.cwd_original.startswith("file:///"):
-            header_cwd_note = conversation.cwd_original
-        else:
-            header_cwd_note = None
-        entries: list[dict[str, Any]] = [header]
-
+        if self.parent_session:
+            header["parentSession"] = self.parent_session
         def push(payload: dict[str, Any], kind: str, step: Step | None = None) -> _Node:
             node = _Node(payload=payload, kind=kind, step=step)
             self.nodes.append(node)
@@ -196,6 +203,7 @@ class PiSessionWriter:
                     "cwdOriginal": conversation.cwd_original,
                     "updatedAt": conversation.updated_at,
                     "subagents": self.include_subagent_note,
+                    "lineage": conversation.provenance,
                 },
                 "timestamp": created,
             },
@@ -246,6 +254,25 @@ class PiSessionWriter:
 
     def _emit_step(self, step: Step, push) -> None:
         stamp = self._stamp(step)
+        for position, error in enumerate(step.transcript_errors):
+            push(
+                {
+                    "type": "custom",
+                    "customType": "agy.transcriptError",
+                    "data": {
+                        "step": step.idx,
+                        "kind": step.kind,
+                        "stepType": step.raw_type,
+                        "status": step.status,
+                        "position": position,
+                        "error": error,
+                    },
+                    "timestamp": stamp,
+                },
+                "custom",
+                step,
+            )
+            self._count("transcript_errors")
         if step.kind == "user":
             text = step.text or ""
             blocks = self._images(step, stamp, push)
@@ -288,6 +315,18 @@ class PiSessionWriter:
                         "toolName": step.result_call_name or "unknown_tool",
                         "content": blocks,
                         "isError": bool(step.is_error),
+                        **(
+                            {
+                                "details": {
+                                    "agy": {
+                                        "outputPath": step.output_path,
+                                        "outputBytes": step.output_bytes,
+                                    }
+                                }
+                            }
+                            if step.output_path
+                            else {}
+                        ),
                         "timestamp": epoch_ms(stamp),
                     },
                 },
@@ -295,6 +334,9 @@ class PiSessionWriter:
                 step,
             )
             self._count("tool_results")
+            if step.output_path:
+                self._count("tool_output_refs")
+                self._count("tool_output_bytes", step.output_bytes or 0)
         elif step.kind == "system":
             text = step.text or ""
             if not text.strip():
@@ -317,7 +359,13 @@ class PiSessionWriter:
                 {
                     "type": "custom",
                     "customType": "agy.notice",
-                    "data": {"step": step.idx, "status": step.status, "text": step.text},
+                    "data": {
+                        "step": step.idx,
+                        "status": step.status,
+                        "text": step.text,
+                        "detail": step.notice_detail,
+                        "code": step.notice_code,
+                    },
                     "timestamp": stamp,
                 },
                 "custom",
@@ -378,6 +426,8 @@ class PiSessionWriter:
         stop_reason = "toolUse" if step.calls else "stop"
         if step.status == 7:
             stop_reason = "error"
+        elif step.status == 6:
+            stop_reason = "aborted"
         message: dict[str, Any] = {
             "role": "assistant",
             "content": content,
@@ -430,6 +480,8 @@ class PiSessionWriter:
                 "tokensBeforeSource": step.tokens_before_source or "none",
             }
         }
+        if step.artifacts:
+            details["agy"]["artifacts"] = step.artifacts
         payload: dict[str, Any] = {
             "type": "compaction",
             "summary": step.summary,
@@ -460,6 +512,8 @@ def write_session(
     image_mode: str = "reference",
     overwrite: bool = False,
     subagent_note: str | None = None,
+    shell_tool: str | None = None,
+    parent_session: str | None = None,
 ) -> WriteResult:
     writer = PiSessionWriter(
         conversation,
@@ -467,6 +521,8 @@ def write_session(
         max_image_bytes=max_image_bytes,
         image_mode=image_mode,
         include_subagent_note=subagent_note,
+        shell_tool=shell_tool,
+        parent_session=parent_session,
     )
     entries = writer.build()
     path = session_file_path(base_dir, conversation)

@@ -7,20 +7,22 @@ recovered without inventing anything.
 """
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from .model import Conversation, Counters, Step
+from .model import Conversation, Counters
 from .pi_writer import (
     API,
     PROVIDER,
     epoch_ms,
     iso_timestamp,
-    mangle_cwd,
     split_model,
 )
 
-MAX_LOG_CHARS = 400_000
+# Antigravity task logs are model output and can be tens of megabytes. Preserve
+# them whole. Only guard against a pathological file that would blow up a session.
+MAX_LOG_CHARS = 50_000_000
 
 
 @dataclass
@@ -31,6 +33,8 @@ class SubagentTask:
     brief_source: str
     result_text: str
     log_text: str
+    log_bytes: int = 0
+    truncated: bool = False
 
 
 def _brief_for_task(conversation: Conversation, task_number: int) -> tuple[str | None, str]:
@@ -82,13 +86,16 @@ def collect_tasks(
             continue
         task_number = int(digits)
         try:
+            log_bytes = path.stat().st_size
             log_text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             counters.drop("unreadable task log")
             continue
+        truncated = False
         if len(log_text) > MAX_LOG_CHARS:
             counters.note(f"task-{task_number} log truncated to {MAX_LOG_CHARS} chars")
             log_text = log_text[:MAX_LOG_CHARS]
+            truncated = True
         brief, source = _brief_for_task(conversation, task_number)
         if brief is None:
             counters.drop("subagent brief not recoverable (child session uses the log only)")
@@ -100,6 +107,8 @@ def collect_tasks(
                 brief_source=source,
                 result_text=_result_for_task(conversation, task_number) or "",
                 log_text=log_text,
+                log_bytes=log_bytes,
+                truncated=truncated,
             )
         )
     return tasks
@@ -135,7 +144,6 @@ def write_subagent_sessions(
             counters.drop("subagent child session already existed")
             continue
         start = iso_timestamp(conversation.created_at)
-        stamp = start.replace(":", "-").replace(".", "-")
         header = {
             "type": "session",
             "version": 3,
@@ -155,6 +163,9 @@ def write_subagent_sessions(
                     "conversationId": conversation.id,
                     "taskId": f"{conversation.id}/task-{task.task_number}",
                     "logPath": str(task.log_path),
+                    "logBytes": task.log_bytes,
+                    "logChars": len(task.log_text),
+                    "truncated": task.truncated,
                     "briefSource": task.brief_source,
                     "result": task.result_text,
                 },
@@ -211,7 +222,12 @@ def write_subagent_sessions(
             {k: e[k] for k in ("type", "id", "parentId", *e.keys()) if k in e} for e in entries[1:]
         ]
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in ordered) + "\n", encoding="utf-8")
+        tmp = path.with_suffix(".jsonl.tmp")
+        tmp.write_text(
+            "\n".join(json.dumps(e, ensure_ascii=False) for e in ordered) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
         written.append(path)
         counters.convert("subagent_sessions")
     return written
@@ -225,6 +241,8 @@ def subagent_manifest(tasks: list[SubagentTask], written: list[Path]) -> list[di
             "briefSource": task.brief_source,
             "hasBrief": task.brief is not None,
             "logChars": len(task.log_text),
+            "logBytes": task.log_bytes,
+            "truncated": task.truncated,
             "childSession": str(written[index]) if index < len(written) else None,
         }
         for index, task in enumerate(tasks)

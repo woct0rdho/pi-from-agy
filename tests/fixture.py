@@ -181,7 +181,7 @@ def build_store(root: Path) -> dict:
         {
             "step_index": MEDIA_STEP,
             "type": "GENERIC",
-            "status": "DONE",
+            "status": "RUNNING",
             "created_at": "2026-01-02T03:04:08Z",
             "content": "captured",
             "media": [{"mime_type": "image/png", "uri": media.as_uri()}],

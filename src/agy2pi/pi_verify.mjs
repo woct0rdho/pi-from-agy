@@ -2,8 +2,7 @@
 // Usage: node pi_verify.mjs <session.jsonl> [moduleRoot]
 // Prints a single JSON object. Exits non-zero when the session cannot be loaded.
 
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -23,15 +22,18 @@ function resolveSessionManager() {
   );
   for (const candidate of candidates) {
     try {
+      if (!existsSync(candidate)) continue;
       return { url: pathToFileURL(candidate).href, path: candidate };
     } catch {
       // keep looking
     }
   }
-  throw new Error("SessionManager module not found. Pass the dist/core directory as argv[3]");
+  throw new Error(
+    `SessionManager module not found. Tried: ${candidates.join(", ")}. Pass the dist/core directory as argv[3]`,
+  );
 }
 
-const { url } = resolveSessionManager();
+const { url, path: modulePath } = resolveSessionManager();
 const mod = await import(url);
 const SessionManager = mod.SessionManager;
 if (!SessionManager) throw new Error("SessionManager export missing");
@@ -56,6 +58,26 @@ const count = (list, key) => {
 
 const entryTypes = count(entries, "type");
 const contextRoles = count(messages, "role");
+
+let duplicateEntryIds = 0;
+let missingParents = 0;
+const entryIds = new Set();
+for (const entry of entries) {
+  if (!entry.id) continue;
+  if (entryIds.has(entry.id)) duplicateEntryIds += 1;
+  entryIds.add(entry.id);
+}
+for (const entry of entries) {
+  if (entry.parentId && !entryIds.has(entry.parentId)) missingParents += 1;
+}
+
+let piVersion = null;
+try {
+  const packageJson = join(dirname(dirname(dirname(modulePath))), "package.json");
+  piVersion = JSON.parse(readFileSync(packageJson, "utf8")).version ?? null;
+} catch {
+  // Not fatal: only used in the report.
+}
 
 let thinkingBlocks = 0;
 let thinkingEmptyText = 0;
@@ -178,9 +200,12 @@ process.stdout.write(
       sessionFile: sessionPath,
       sessionId: manager.getSessionId(),
       sessionName: manager.getSessionName() ?? null,
+      piVersion,
       header: manager.getHeader(),
       lines: raw.length,
       jsonErrors,
+      duplicateEntryIds,
+      missingParents,
       entries: entries.length,
       entryTypes,
       branchEntries: branch.length,

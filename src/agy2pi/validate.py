@@ -8,6 +8,7 @@ tool-call signature bytes.
 
 import base64
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,8 +35,10 @@ def _collect(session_path: Path) -> dict:
     assistants: set[str] = set()
     thinking: set[str] = set()
     results: set[str] = set()
+    results_by_id: dict[str, str] = {}
     summaries: set[str] = set()
     calls: set[tuple[str, str]] = set()
+    calls_by_id: dict[str, dict] = {}
     signatures: set[bytes] = set()
 
     for raw in session_path.read_text(encoding="utf-8").splitlines():
@@ -72,26 +75,39 @@ def _collect(session_path: Path) -> dict:
                         )
                     )
                     signature = block.get("thoughtSignature")
+                    raw_signature = base64.b64decode(signature) if signature else None
+                    calls_by_id[block.get("id")] = {
+                        "name": block.get("name"),
+                        "arguments": block.get("arguments"),
+                        "signature": raw_signature,
+                    }
                     if signature:
-                        signatures.add(base64.b64decode(signature))
+                        signatures.add(raw_signature)
         elif role == "toolResult":
             texts = "".join(
                 block.get("text", "") for block in content if block.get("type") == "text"
             )
             results.add(_normalize(texts))
+            results_by_id[message.get("toolCallId")] = _normalize(texts)
     return {
         "users": users,
         "assistants": assistants,
         "thinking": thinking,
         "results": results,
+        "resultsById": results_by_id,
         "summaries": summaries,
         "calls": calls,
+        "callsById": calls_by_id,
         "signatures": signatures,
     }
 
 
 def check_content(
-    conversation: Conversation, session_path: Path, *, rename_tools: bool = True
+    conversation: Conversation,
+    session_path: Path,
+    *,
+    rename_tools: bool = True,
+    shell_tool: str | None = None,
 ) -> ContentCheck:
     pool = _collect(session_path)
     counters = {
@@ -119,14 +135,27 @@ def check_content(
             if _normalize(step.thinking):
                 lookup("thinking", _normalize(step.thinking), f"thinking step {step.idx}")
             for call in step.calls:
-                mapped = map_call(call, rename_tools)
+                mapped = map_call(call, rename_tools, shell_tool)
+                label = f"call {call.id} ({call.name}) at step {step.idx}"
                 lookup(
                     "calls",
                     (mapped.name, json.dumps(mapped.arguments, sort_keys=True, ensure_ascii=False)),
-                    f"call {call.id} ({call.name}) at step {step.idx}",
+                    label,
                 )
                 if call.signature:
                     lookup("signatures", call.signature, f"signature of call {call.id}")
+                recorded = pool["callsById"].get(call.id)
+                if recorded is None:
+                    missing.append(f"{label}: call id not present in session")
+                else:
+                    if recorded["name"] != mapped.name:
+                        missing.append(
+                            f"{label}: session name {recorded['name']!r} != mapped {mapped.name!r}"
+                        )
+                    if recorded["arguments"] != mapped.arguments:
+                        missing.append(f"{label}: session arguments differ from mapped arguments")
+                    if call.signature != recorded["signature"]:
+                        missing.append(f"{label}: session signature differs")
         elif step.kind == "tool_result" and _normalize(step.text):
             lookup("results", _normalize(step.text), f"tool result step {step.idx}")
         elif step.kind == "system" and _normalize(step.text):
@@ -137,18 +166,126 @@ def check_content(
     return ContentCheck(ok=not missing, checked=counters, missing=missing)
 
 
-def check_subagent_children(written: list[Path]) -> list[str]:
+def check_transcript_alignment(conversation: Conversation, session_path: Path, transcript: dict) -> list[str]:
+    """Independent source check: session content against the readable transcript mirror.
+
+    `check_content` compares against the intermediate `Step` values, so a decoding bug
+    that corrupts both sides equally would go unnoticed. The transcript is a second,
+    differently produced rendering of the same conversation. Every tool result, user
+    prompt, system notice and checkpoint summary must agree with it.
+    """
+    user_wrapper = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.DOTALL)
+    summary_wrapper = re.compile(r"<summary>(.*)</summary>", re.DOTALL)
+    pool = _collect(session_path)
     problems: list[str] = []
-    for path in written:
-        try:
-            header = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
-        except (OSError, json.JSONDecodeError, IndexError) as exc:
-            problems.append(f"{path.name}: unreadable header ({exc})")
+    checked = 0
+    for step in conversation.steps:
+        record = transcript.get(step.idx)
+        if record is None:
             continue
+        content = record.content or ""
+        if step.kind == "tool_result" and content.strip():
+            checked += 1
+            expected = _normalize(content)
+            actual = pool["resultsById"].get(step.result_call_id or "")
+            if actual is None:
+                problems.append(f"tool result step {step.idx}: not present in session")
+            elif actual != expected:
+                problems.append(f"tool result step {step.idx}: session text differs from transcript")
+        elif step.kind == "user" and content.strip():
+            match = user_wrapper.search(content)
+            expected = _normalize(match.group(1) if match else content)
+            checked += 1
+            if expected != _normalize(step.text):
+                problems.append(f"user step {step.idx}: extracted text differs from transcript")
+        elif step.kind == "system" and content.strip():
+            checked += 1
+            if _normalize(content) != _normalize(step.text):
+                problems.append(f"system step {step.idx}: text differs from transcript")
+        elif step.kind == "checkpoint" and content.strip() and step.summary:
+            checked += 1
+            match = summary_wrapper.search(content)
+            if match is None or _normalize(match.group(1)) != _normalize(step.summary):
+                problems.append(f"checkpoint step {step.idx}: summary differs from transcript")
+        elif step.kind == "planner" and content.strip() and (step.text or "").strip():
+            checked += 1
+            if _normalize(content) != _normalize(step.text):
+                problems.append(f"assistant step {step.idx}: text differs from transcript")
+    if not checked:
+        problems.append("transcript alignment checked nothing")
+    return problems
+
+
+def check_subagent_children(written: list[Path], tasks=None) -> list[str]:
+    problems: list[str] = []
+    for index, path in enumerate(written):
+        try:
+            entries = [
+                json.loads(line)
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        except (OSError, json.JSONDecodeError) as exc:
+            problems.append(f"{path.name}: unreadable session ({exc})")
+            continue
+        if not entries:
+            problems.append(f"{path.name}: empty session")
+            continue
+        header = entries[0]
         parent = header.get("parentSession")
         if not parent:
             problems.append(f"{path.name}: no parentSession")
             continue
         if not Path(parent).exists():
             problems.append(f"{path.name}: parentSession does not exist ({parent})")
+            continue
+        task = tasks[index] if tasks is not None and index < len(tasks) else None
+        if task is None:
+            continue
+        messages = [entry.get("message", {}) for entry in entries if entry.get("type") == "message"]
+        roles = [message.get("role") for message in messages]
+        if roles != ["user", "assistant"]:
+            problems.append(f"{path.name}: expected user+assistant messages, got {roles}")
+            continue
+        user = messages[0]
+        assistant = messages[1]
+        if task.brief is not None and user.get("content") != task.brief:
+            problems.append(f"{path.name}: brief text differs from task-{task.task_number}")
+        assistant_text = "".join(
+            block.get("text", "") for block in assistant.get("content") or [] if block.get("type") == "text"
+        )
+        if assistant_text != task.log_text:
+            problems.append(f"{path.name}: task log text differs from task-{task.task_number}.log")
+        provenance = next(
+            (entry for entry in entries if entry.get("type") == "custom" and entry.get("customType") == "agy.subagent"),
+            None,
+        )
+        if provenance is None:
+            problems.append(f"{path.name}: missing agy.subagent provenance entry")
+        elif provenance.get("data", {}).get("logBytes") != task.log_bytes:
+            problems.append(f"{path.name}: provenance logBytes differs from task log size")
     return problems
+
+
+def check_lineage(conversation: Conversation, session_path: Path) -> list[str]:
+    """A nested Antigravity conversation must point at its converted parent session."""
+    parent_id = conversation.provenance.get("parentConversationId")
+    if not parent_id:
+        return []
+    try:
+        header = json.loads(session_path.read_text(encoding="utf-8").splitlines()[0])
+    except (OSError, json.JSONDecodeError, IndexError) as exc:
+        return [f"{session_path.name}: unreadable header ({exc})"]
+    parent_session = header.get("parentSession")
+    if not parent_session:
+        return [f"{session_path.name}: missing parentSession for {parent_id}"]
+    parent_path = Path(parent_session)
+    if not parent_path.is_file():
+        return [f"{session_path.name}: parentSession does not exist ({parent_session})"]
+    try:
+        parent_header = json.loads(parent_path.read_text(encoding="utf-8").splitlines()[0])
+    except (OSError, json.JSONDecodeError, IndexError) as exc:
+        return [f"{session_path.name}: unreadable parent header ({exc})"]
+    if parent_header.get("id") != parent_id:
+        return [f"{session_path.name}: parentSession id {parent_header.get('id')} != {parent_id}"]
+    return []

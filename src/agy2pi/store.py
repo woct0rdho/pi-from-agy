@@ -7,7 +7,6 @@ the original open cannot be disturbed (or disturbed by us).
 
 import json
 import os
-import shutil
 import sqlite3
 import tempfile
 import urllib.parse
@@ -27,7 +26,29 @@ def store_root(explicit: str | None = None) -> Path:
         root = Path.home() / DEFAULT_APP_DIR
     if not root.is_dir():
         raise FileNotFoundError(f"Antigravity CLI store not found: {root}")
-    return root
+    return root.resolve()
+
+
+def uri_to_path(uri: str) -> str:
+    """Turn a store URI (`file:///home/...`, `file:///C:/...`) into a local path.
+
+    Antigravity writes `file://` URIs on every platform. A naive `file:///` strip
+    drops the leading slash on POSIX and makes every media file look relative.
+    Plain (already filesystem) paths are returned unchanged.
+    """
+    if not uri or not uri.lower().startswith("file:"):
+        return uri
+    parsed = urllib.parse.urlparse(uri)
+    path = urllib.parse.unquote(parsed.path)
+    if parsed.netloc and parsed.netloc.lower() not in ("", "localhost"):
+        # UNC share: file://server/share/path
+        path = f"//{parsed.netloc}{path}"
+    if os.name == "nt":
+        # Windows drive letters arrive as /C:/path . UNC paths keep the doubled prefix.
+        if len(path) >= 3 and path[0] == "/" and path[2] == ":":
+            path = path[1:]
+        path = path.replace("/", "\\")
+    return path
 
 
 @dataclass
@@ -41,25 +62,19 @@ class Summary:
     status: str
     killed: bool
     last_user_input_step_index: int
+    parent_conversation_id: str | None = None
+    nesting_depth: int = 0
+    agent_name: str = ""
+    project_id: str = ""
+    app_data_dir: str = ""
+    source: str = ""
+    last_user_input_time: str | None = None
 
     @property
     def cwd(self) -> tuple[str, str | None]:
-        """Return (cwd, original) with a Windows-friendly path derived from the workspace URI."""
+        """Return (cwd, original URI) for the first workspace recorded by the store."""
         for uri in self.workspace_uris:
-            original = uri
-            path = uri
-            if path.startswith("file:///"):
-                path = path[len("file:///"):]
-            elif path.startswith("file://"):
-                path = path[len("file://"):]
-            path = urllib.parse.unquote(path)
-            if os.name == "nt":
-                path = path.replace("/", "\\")
-                if len(path) >= 2 and path[1] == ":":
-                    pass
-            else:
-                path = "/" + path.lstrip("/") if not path.startswith("/") else path
-            return path, original
+            return uri_to_path(uri), uri
         return str(Path.home()), None
 
 
@@ -68,7 +83,12 @@ def _connect_ro(path: Path) -> sqlite3.Connection:
 
 
 def snapshot_sqlite(path: Path, workdir: Path) -> Path:
-    """Copy a live SQLite database consistently (backup API), returning the copy."""
+    """Copy a live SQLite database consistently (backup API), returning the copy.
+
+    The backup API reads through any WAL, so the copy is self-contained. Copying the
+    source `-wal`/`-shm` sidecars afterwards would attach unrelated frames to the
+    snapshot and was the reason a few conversions were flaky on Windows.
+    """
     target = workdir / f"{path.stem}.snapshot.db"
     source = _connect_ro(path)
     try:
@@ -79,13 +99,6 @@ def snapshot_sqlite(path: Path, workdir: Path) -> Path:
             dest.close()
     finally:
         source.close()
-    for suffix in ("-wal", "-shm"):
-        sidecar = path.with_name(path.name + suffix)
-        if sidecar.exists():
-            try:
-                shutil.copy2(sidecar, target.with_name(target.name + suffix))
-            except OSError:
-                pass
     return target
 
 
@@ -95,29 +108,59 @@ def read_summaries(root: Path) -> dict[str, Summary]:
         return {}
     con = _connect_ro(db)
     try:
-        rows = con.execute(
-            "select conversation_id, title, preview, step_count, last_modified_time,"
-            " workspace_uris, status, killed, last_user_input_step_index"
-            " from conversation_summaries"
-        ).fetchall()
+        available = {row[1] for row in con.execute("pragma table_info(conversation_summaries)")}
+        wanted = [
+            "conversation_id",
+            "title",
+            "preview",
+            "step_count",
+            "last_modified_time",
+            "workspace_uris",
+            "status",
+            "killed",
+            "last_user_input_step_index",
+            "parent_conversation_id",
+            "nesting_depth",
+            "agent_name",
+            "project_id",
+            "app_data_dir",
+            "source",
+            "last_user_input_time",
+        ]
+        columns = [column for column in wanted if column in available]
+        cursor = con.execute(f"select {', '.join(columns)} from conversation_summaries")
+        names = [description[0] for description in cursor.description]
+        rows = [dict(zip(names, row)) for row in cursor.fetchall()]
     finally:
         con.close()
     out: dict[str, Summary] = {}
-    for (cid, title, preview, step_count, modified, uris, status, killed, last_user_step) in rows:
+    for row in rows:
+        cid = row["conversation_id"]
         try:
-            parsed = json.loads(uris) if uris else []
+            parsed = json.loads(row.get("workspace_uris") or "[]")
         except json.JSONDecodeError:
             parsed = []
         out[cid] = Summary(
             conversation_id=cid,
-            title=title or "",
-            preview=preview or "",
-            step_count=int(step_count or 0),
-            last_modified=modified,
+            title=row.get("title") or "",
+            preview=row.get("preview") or "",
+            step_count=int(row.get("step_count") or 0),
+            last_modified=row.get("last_modified_time"),
             workspace_uris=[u for u in parsed if isinstance(u, str)],
-            status=status or "",
-            killed=bool(killed),
-            last_user_input_step_index=int(last_user_step if last_user_step is not None else -1),
+            status=row.get("status") or "",
+            killed=bool(row.get("killed")),
+            last_user_input_step_index=int(
+                row.get("last_user_input_step_index")
+                if row.get("last_user_input_step_index") is not None
+                else -1
+            ),
+            parent_conversation_id=row.get("parent_conversation_id") or None,
+            nesting_depth=int(row.get("nesting_depth") or 0),
+            agent_name=row.get("agent_name") or "",
+            project_id=row.get("project_id") or "",
+            app_data_dir=row.get("app_data_dir") or "",
+            source=row.get("source") or "",
+            last_user_input_time=row.get("last_user_input_time"),
         )
     return out
 

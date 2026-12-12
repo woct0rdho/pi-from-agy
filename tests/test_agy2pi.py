@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -13,11 +14,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixture import CONVERSATION_ID, SIGNATURE_BYTES, TASK_NUMBER, build_store  # noqa: E402
 
 from agy2pi import store, verify  # noqa: E402
+from agy2pi.cli import _order_targets  # noqa: E402
 from agy2pi.conversation import load_conversation  # noqa: E402
 from agy2pi.map_tools import map_call, split_model  # noqa: E402
 from agy2pi.model import Call  # noqa: E402
 from agy2pi.pi_writer import mangle_cwd, write_session  # noqa: E402
+from agy2pi.reader import _decode_notice, _decode_user_text, load_transcript  # noqa: E402
 from agy2pi.subagents import collect_tasks, write_subagent_sessions  # noqa: E402
+from agy2pi import protobuf as pb  # noqa: E402
+from agy2pi.validate import check_transcript_alignment  # noqa: E402
 
 
 @pytest.fixture()
@@ -29,9 +34,6 @@ def fixture_store(tmp_path):
 
 def _read_entries(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-
-
-# --- unit -------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -53,14 +55,46 @@ def test_map_call_renames_and_keeps_source_fields():
     assert read.name == "read"
     assert read.arguments == {"path": "a.ts", "offset": 10, "limit": 10}
 
-    run = map_call(Call(id="c2", name="run_command", arguments={"CommandLine": "ls", "WaitMsBeforeAsync": 5000}), True)
+    run = map_call(
+        Call(id="c2", name="run_command", arguments={"CommandLine": "ls", "WaitMsBeforeAsync": 5000}),
+        True,
+        "powershell",
+    )
     assert run.name == "powershell"
     assert run.arguments["command"] == "ls"
     assert run.arguments["_agy"] == {"WaitMsBeforeAsync": 5000}
 
+    run_bash = map_call(
+        Call(id="c2b", name="run_command", arguments={"CommandLine": "ls", "TimeoutMs": 1500}),
+        True,
+        "bash",
+    )
+    assert run_bash.name == "bash"
+    assert run_bash.arguments == {"command": "ls", "timeout": 1.5}
+
     edit = map_call(Call(id="c3", name="edit_file", arguments={"Path": "a.ts", "Target": "x", "Replacement": "y"}), True)
     assert edit.name == "edit"
     assert edit.arguments == {"path": "a.ts", "edits": [{"oldText": "x", "newText": "y"}]}
+
+    multi = map_call(
+        Call(
+            id="c3b",
+            name="edit_file",
+            arguments={
+                "Path": "a.ts",
+                "Edits": [
+                    {"Target": "x", "Replacement": "y"},
+                    {"Target": "z", "Replacement": "w"},
+                ],
+            },
+        ),
+        True,
+    )
+    assert multi.name == "edit"
+    assert multi.arguments == {
+        "path": "a.ts",
+        "edits": [{"oldText": "x", "newText": "y"}, {"oldText": "z", "newText": "w"}],
+    }
 
     untouched = map_call(Call(id="c4", name="update_steps", arguments={"steps": []}), True)
     assert untouched.name == "update_steps"
@@ -70,12 +104,129 @@ def test_map_call_renames_and_keeps_source_fields():
     assert verbatim.arguments == {"Path": "a.ts"}
 
 
+def test_uri_to_path_keeps_platform_absolute_paths():
+    if os.name == "nt":
+        assert store.uri_to_path("file:///C:/Users/me/project") == "C:\\Users\\me\\project"
+        assert store.uri_to_path("file:///C:/Users/me/My%20Project") == "C:\\Users\\me\\My Project"
+        assert store.uri_to_path("C:\\Users\\me\\project") == "C:\\Users\\me\\project"
+    else:
+        assert store.uri_to_path("file:///home/user/project") == "/home/user/project"
+        assert store.uri_to_path("file:///home/user/My%20Project") == "/home/user/My Project"
+        assert store.uri_to_path("/home/user/project") == "/home/user/project"
+    assert store.uri_to_path("") == ""
+
+
+def test_transcript_keeps_retry_errors_with_the_latest_result(tmp_path):
+    path = tmp_path / "transcript.jsonl"
+    records = [
+        {"step_index": 5, "type": "ERROR_MESSAGE", "status": "DONE", "error": "boom"},
+        {"step_index": 5, "type": "GENERIC", "status": "DONE", "content": "ok"},
+    ]
+    path.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
+    record = load_transcript(path)[5]
+    assert record.content == "ok"
+    assert record.errors == ["boom"]
+
+
+def test_nested_user_wrapper_is_unwrapped():
+    inner = pb.encode_text_field(1, "Review this repo.")
+    assert _decode_user_text({3: [inner]}) == "Review this repo."
+    assert _decode_user_text({2: [b"plain text"], 3: [inner]}) == "plain text"
+
+
+def test_nested_notice_is_unwrapped():
+    details = (
+        pb.encode_text_field(1, "Individual quota reached.")
+        + pb.encode_text_field(2, "RESOURCE_EXHAUSTED")
+        + pb.encode_text_field(3, "HTTP 429 Too Many Requests")
+        + pb.encode_varint_field(7, 429)
+    )
+    outer = pb.encode_bytes_field(3, details)
+    payload = pb.encode_bytes_field(24, outer)
+    text, detail, code = _decode_notice(payload)
+    assert text == "Individual quota reached."
+    assert detail == "HTTP 429 Too Many Requests"
+    assert code == 429
+
+
+def test_message_metadata_recovers_a_pruned_signature(fixture_store):
+    root = fixture_store["root"]
+    signature = bytes(range(16))
+    messages = root / "brain" / CONVERSATION_ID / ".system_generated" / "messages"
+    messages.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "sourceMetadata": {
+            "tool": {
+                "stepIndex": 3,
+                "toolCall": {
+                    "id": "call_run_1",
+                    "name": "run_command",
+                    "argumentsJson": json.dumps({"CommandLine": "inspect the fixture"}),
+                    "thinkingSignature": base64.b64encode(signature).decode("ascii"),
+                },
+            }
+        }
+    }
+    (messages / "message.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    conversation, stats = load_conversation(CONVERSATION_ID, root=root)
+    call = next(c for step in conversation.steps for c in step.calls if c.id == "call_run_1")
+    assert call.signature == signature
+    assert stats["messages"]["signatures_recovered"] == 1
+    assert stats["messages"]["signature_conflicts"] == 0
+
+
+def test_transcript_alignment_detects_a_tampered_result(fixture_store, tmp_path):
+    root = fixture_store["root"]
+    conversation, _ = load_conversation(CONVERSATION_ID, root=root)
+    written = write_session(conversation, tmp_path / "sessions")
+    assert check_transcript_alignment(conversation, written.path, conversation._transcript) == []
+
+    lines = written.path.read_text(encoding="utf-8").splitlines()
+    for index, line in enumerate(lines):
+        entry = json.loads(line)
+        if (
+            entry.get("type") == "message"
+            and entry["message"].get("role") == "toolResult"
+            and entry["message"].get("toolCallId") == "call_image_1"
+        ):
+            entry["message"]["content"] = [{"type": "text", "text": "tampered"}]
+            lines[index] = json.dumps(entry, ensure_ascii=False)
+            break
+    written.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    problems = check_transcript_alignment(conversation, written.path, conversation._transcript)
+    assert any("differs from transcript" in problem for problem in problems)
+
+
+def test_find_session_manager_module_from_env(tmp_path, monkeypatch):
+    core = tmp_path / "package" / "dist" / "core"
+    core.mkdir(parents=True)
+    (core / "session-manager.js").write_text("export class SessionManager {}\n", encoding="utf-8")
+    (tmp_path / "package" / "package.json").write_text('{"version": "9.9.9"}', encoding="utf-8")
+    monkeypatch.setenv("PI_SESSION_MANAGER", str(core))
+    verify.clear_module_cache()
+    try:
+        assert verify.find_session_manager_module() == str(core)
+    finally:
+        verify.clear_module_cache()
+
+
 def test_mangle_cwd_matches_pi_layout():
     assert mangle_cwd(r"C:\pi-antigravity") == "--C--pi-antigravity--"
     assert mangle_cwd("/home/user/project") == "--home-user-project--"
 
 
-# --- end to end -------------------------------------------------------------
+def test_nested_conversations_are_converted_after_their_parents():
+    parents = {"parent": None, "child": "parent", "grandchild": "child", "other": None}
+    ordered = _order_targets(["child", "grandchild", "other", "parent"], parents)
+    assert ordered.index("parent") < ordered.index("child") < ordered.index("grandchild")
+
+
+def test_parent_session_is_written_into_the_header(fixture_store, tmp_path):
+    conversation, _ = load_conversation(CONVERSATION_ID, root=fixture_store["root"])
+    written = write_session(conversation, tmp_path / "sessions", parent_session="/tmp/parent.jsonl")
+    header = _read_entries(written.path)[0]
+    assert header["parentSession"] == "/tmp/parent.jsonl"
 
 
 def test_conversion_preserves_everything(fixture_store, tmp_path):
@@ -135,6 +286,8 @@ def test_conversion_preserves_everything(fixture_store, tmp_path):
         assert result["message"]["toolCallId"] in paired_ids
     image_result = next(r for r in results if r["message"]["toolCallId"] == "call_image_1")
     assert any(block["type"] == "image" for block in image_result["message"]["content"])
+    # A successfully started background task stays RUNNING in the mirror. Not an error.
+    assert image_result["message"]["isError"] is False
 
     # compaction: wrapper stripped, anchor resolves to the turn in progress
     compaction = next(e for e in entries if e["type"] == "compaction")
@@ -183,6 +336,7 @@ def test_reference_mode_records_image_paths(fixture_store, tmp_path):
     assert len(references) == 1
     images = references[0]["data"]["images"]
     assert images[0]["path"].endswith("step_6_media_0.png")
+    assert Path(images[0]["path"]).is_absolute()
     assert images[0]["bytes"] > 0
 
     result = verify.audit(conversation, written.path, written.written, expect_images=0)
